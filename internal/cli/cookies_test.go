@@ -545,3 +545,126 @@ skip_chrome_sqlite: true
 		t.Errorf("Chrome Safe Storage read %d time(s) with an unreadable config dir; want 0", n)
 	}
 }
+
+// seedDiaProfile writes a Dia profile store under home so discovery labels
+// it dia/<profile>.
+func seedDiaProfile(t *testing.T, home, profile string, cookies []chrome.Cookie) {
+	t.Helper()
+	dir := filepath.Join(home, "Library", "Application Support", "Dia", "User Data", profile)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", profile, err)
+	}
+	seedSourceCookiesDB(t, filepath.Join(dir, "Cookies"), cookies, safeStorageTestKey)
+}
+
+// seedTwoGoogleProfiles models two profiles signed in to different Google
+// accounts: a first-wins union would hand back Profile 10's session.
+func seedTwoGoogleProfiles(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CHROME_USER_DATA_DIR", "")
+	withConfigDir(t, t.TempDir())
+	seedDiaProfile(t, home, "Profile 10", []chrome.Cookie{
+		{HostKey: ".google.com", Name: "SID", Value: "profile-10", Path: "/"},
+	})
+	seedDiaProfile(t, home, "Profile 11", []chrome.Cookie{
+		{HostKey: ".google.com", Name: "SID", Value: "profile-11", Path: "/"},
+		{HostKey: "accounts.google.com", Name: "LSID", Value: "profile-11-lsid", Path: "/"},
+		{HostKey: ".example.com", Name: "other", Value: "off-domain", Path: "/"},
+	})
+	return home
+}
+
+func TestCollectDomainCookiesFromStore_ReadsOnlyThatProfile(t *testing.T) {
+	skipUnlessDarwin(t)
+	seedTwoGoogleProfiles(t)
+	stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+
+	got, err := collectDomainCookiesFromStore("dia/Profile 11", ".google.com", nil)
+	if err != nil {
+		t.Fatalf("collectDomainCookiesFromStore: %v", err)
+	}
+	values := map[string]string{}
+	for _, c := range got {
+		values[c.Name] = c.Value
+	}
+	if len(got) != 2 || values["SID"] != "profile-11" || values["LSID"] != "profile-11-lsid" {
+		t.Errorf("want only Profile 11's google.com cookies; got %+v", got)
+	}
+}
+
+func TestCollectDomainCookiesFromStore_UnknownStoreListsAvailable(t *testing.T) {
+	skipUnlessDarwin(t)
+	seedTwoGoogleProfiles(t)
+	stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+
+	_, err := collectDomainCookiesFromStore("dia/Profile 12", ".google.com", nil)
+	if err == nil || !strings.Contains(err.Error(), "dia/Profile 10, dia/Profile 11") {
+		t.Fatalf("want an error listing the available stores; got %v", err)
+	}
+}
+
+func TestCollectDomainCookiesFromStore_SkipChromeSQLiteNeverReadsSafeStorage(t *testing.T) {
+	skipUnlessDarwin(t)
+	seedTwoGoogleProfiles(t)
+	writeFile(t, filepath.Join(common.ConfigDir, "sink.yaml"), `listen:
+  addr: 100.80.229.80:9999
+peer:
+  hostname: macbook-pro
+skip_chrome_sqlite: true
+`)
+	stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+
+	if _, err := collectDomainCookiesFromStore("dia/Profile 11", ".google.com", nil); err == nil || !strings.Contains(err.Error(), "skip_chrome_sqlite") {
+		t.Fatalf("want a skip_chrome_sqlite refusal; got %v", err)
+	}
+	if n := stub.count(); n != 0 {
+		t.Errorf("Chrome Safe Storage read %d time(s) under skip_chrome_sqlite; want 0", n)
+	}
+}
+
+func TestCookiesCommandStoreExcludesSidecar(t *testing.T) {
+	skipUnlessDarwin(t)
+	home := seedTwoGoogleProfiles(t)
+	stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+	sidecarPath, err := sidecar.DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(sidecarPath, home) {
+		t.Fatalf("sidecar %s is outside the test home", sidecarPath)
+	}
+	makeSidecarAt(t, sidecarPath, [][3]string{{".google.com", "SID", "from-sidecar"}})
+
+	var out bytes.Buffer
+	cookiesCmd.SetOut(&out)
+	t.Cleanup(func() { cookiesCmd.SetOut(nil); cookiesDomain, cookiesStore = "", "" })
+	cookiesDomain, cookiesStore = ".google.com", "dia/Profile 11"
+	if err := cookiesCmd.RunE(cookiesCmd, nil); err != nil {
+		t.Fatalf("cookies --store: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); !strings.Contains(got, "SID=profile-11") || strings.Contains(got, "from-sidecar") {
+		t.Errorf("want Profile 11's SID and no sidecar cookie; got %q", got)
+	}
+}
+
+func TestStoresCommandListsLabelsWithoutSafeStorage(t *testing.T) {
+	skipUnlessDarwin(t)
+	seedTwoGoogleProfiles(t)
+	stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+	var out bytes.Buffer
+	storesCmd.SetOut(&out)
+	t.Cleanup(func() { storesCmd.SetOut(nil); common.JSON = false })
+	common.JSON = true
+	if err := storesCmd.RunE(storesCmd, nil); err != nil {
+		t.Fatalf("stores: %v", err)
+	}
+	var labels []string
+	if err := json.Unmarshal(out.Bytes(), &labels); err != nil || strings.Join(labels, ",") != "dia/Profile 10,dia/Profile 11" {
+		t.Fatalf("stores --json = %s (%v)", out.String(), err)
+	}
+	if n := stub.count(); n != 0 {
+		t.Errorf("stores read Safe Storage %d time(s); want 0", n)
+	}
+}
