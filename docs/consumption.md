@@ -50,6 +50,24 @@ Behavior:
 - Empty is not an error. A missing sidecar or no match prints nothing and exits
   0, so a consumer can fall through to its own auth path.
 
+### One profile's cookies
+
+The default output is a union across the sidecar and every discovered
+profile, first match wins per host and name. That is wrong for a site signed
+in differently per profile: Google, for example, keeps a multi-login jar per
+profile, and a union can splice two accounts' cookies together. Name one
+profile, as `agentcookie doctor` lists it, to read that store alone:
+
+```
+agentcookie cookies --domain .google.com --store "dia/Profile 11" --json
+```
+
+`agentcookie stores --json` lists the labels `--store` accepts, without
+reading Safe Storage, so a consumer whose session moves between profiles can
+try each one. `--store` skips the sidecar and every other profile. An unknown store fails
+and lists the available ones, and `skip_chrome_sqlite` refuses it outright,
+since it can only be served by a Safe Storage read.
+
 A CLI's auth step should try `agentcookie cookies` first (via `exec.LookPath`),
 and fall back to its existing path when agentcookie is absent or returns
 nothing. agentcookie is always a soft dependency: tools must work without it.

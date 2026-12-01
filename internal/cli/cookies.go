@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,7 +21,7 @@ import (
 	"github.com/mvanhorn/agentcookie/pkg/sidecar"
 )
 
-var cookiesDomain string
+var cookiesDomain, cookiesStore string
 
 var cookiesCmd = &cobra.Command{
 	Use:   "cookies",
@@ -35,13 +36,19 @@ sets skip_chrome_sqlite, in which case only the sidecar is read and Chrome
 Safe Storage is never touched. On Linux, only the sidecar is read (Chrome
 SQLite decryption requires libsecret, which is not implemented).
 
+--store reads exactly one browser profile, named the way doctor lists it
+(browser/profile, e.g. dia/Profile 11), and skips the sidecar and every other
+profile. Use it when the same site is signed in differently across profiles,
+such as Google accounts, where a union would mix sessions.
+
 This is the supported, universal consumption path: shell out to it from a
 CLI's auth step (the way CLIs already shell out to press-auth) instead of
 importing agentcookie. Output is a Cookie header by default, or a JSON array
 with --json.
 
   agentcookie cookies --domain .amazon.com
-  agentcookie cookies --domain instacart.com --json | jq .`,
+  agentcookie cookies --domain instacart.com --json | jq .
+  agentcookie cookies --domain .google.com --store "dia/Profile 11" --json`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if cookiesDomain == "" {
 			return fmt.Errorf("cookies: --domain is required (e.g. --domain .amazon.com)")
@@ -56,7 +63,12 @@ with --json.
 		}
 		matcher := protocol.NewBlocklistMatcher(bl)
 
-		cookies, err := collectDomainCookiesUnion(path, cookiesDomain, matcher)
+		var cookies []sidecar.Cookie
+		if cookiesStore != "" {
+			cookies, err = collectDomainCookiesFromStore(cookiesStore, cookiesDomain, matcher)
+		} else {
+			cookies, err = collectDomainCookiesUnion(path, cookiesDomain, matcher)
+		}
 		if err != nil {
 			return fmt.Errorf("cookies: %w", err)
 		}
@@ -86,28 +98,112 @@ func collectDomainCookiesUnion(sidecarPath, domain string, matcher *protocol.Blo
 	// On Darwin, also read from discovered Chrome profiles.
 	// Include config's CDP.ProfileDir if set.
 	if runtime.GOOS == "darwin" {
-		profileDir := ""
-		sinkCfg, loadErr := config.LoadSink(common.ConfigDir) // nil when absent or invalid
-		if sinkCfg != nil {
-			profileDir = sinkCfg.CDP.ProfileDir
-		}
-		// Only a sink.yaml confirmed missing allows the read without a
-		// config. One that exists but fails to load, or cannot be checked,
-		// may still set skip_chrome_sqlite, so fail closed and say why.
-		sinkPath := filepath.Join(common.ConfigDir, "sink.yaml")
-		_, statErr := os.Stat(sinkPath)
-		unloadableSinkConfig := loadErr != nil && !os.IsNotExist(statErr)
-		if unloadableSinkConfig {
-			fmt.Fprintf(os.Stderr, "agentcookie cookies: %s could not be loaded (%v); returning sidecar cookies only, not Chrome profiles\n", sinkPath, loadErr)
-		}
-		// skip_chrome_sqlite means no Safe Storage read: sidecar only.
-		if !unloadableSinkConfig && safeStorageReadAllowed(sinkCfg) {
+		profileDir, err := profileReadGate()
+		switch {
+		case errors.Is(err, errProfileReadsDisabled):
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "agentcookie cookies: %v; returning sidecar cookies only, not Chrome profiles\n", err)
+		default:
 			chromeCookies := collectDomainCookiesFromChrome(domain, matcher, seen, profileDir)
 			sidecarCookies = append(sidecarCookies, chromeCookies...)
 		}
 	}
 
 	return sidecarCookies, nil
+}
+
+// errProfileReadsDisabled marks skip_chrome_sqlite: the operator forbade
+// Safe Storage reads, so the union quietly serves sidecar cookies only.
+var errProfileReadsDisabled = errors.New("sink.yaml sets skip_chrome_sqlite, which forbids reading browser profiles")
+
+// profileReadGate decides whether browser profiles may be decrypted and
+// returns the configured CDP profile dir to include in discovery. Only a
+// sink.yaml confirmed missing allows the read without a config. One that
+// exists but fails to load, or cannot be checked, may still set
+// skip_chrome_sqlite, so it fails closed and says why.
+func profileReadGate() (string, error) {
+	sinkCfg, loadErr := config.LoadSink(common.ConfigDir) // nil when absent or invalid
+	sinkPath := filepath.Join(common.ConfigDir, "sink.yaml")
+	if _, statErr := os.Stat(sinkPath); loadErr != nil && !os.IsNotExist(statErr) {
+		return "", fmt.Errorf("%s could not be loaded (%v)", sinkPath, loadErr)
+	}
+	if !safeStorageReadAllowed(sinkCfg) {
+		return "", errProfileReadsDisabled
+	}
+	if sinkCfg == nil {
+		return "", nil
+	}
+	return sinkCfg.CDP.ProfileDir, nil
+}
+
+// storeLabel names a profile store the way doctor lists it.
+func storeLabel(s chromepaths.Store) string {
+	return s.Browser + "/" + s.Profile
+}
+
+// collectDomainCookiesFromStore reads one browser profile store, named by
+// its doctor label, and never falls back to the sidecar or other profiles.
+// Sites signed in differently per profile (Google multi-login jars) need
+// one coherent jar; a first-wins union can splice two accounts together.
+func collectDomainCookiesFromStore(label, domain string, matcher *protocol.BlocklistMatcher) ([]sidecar.Cookie, error) {
+	if runtime.GOOS != "darwin" {
+		return nil, fmt.Errorf("--store reads browser profiles, which is supported on macOS only")
+	}
+	profileDir, err := profileReadGate()
+	if err != nil {
+		return nil, fmt.Errorf("--store: %w", err)
+	}
+	var matches []chromepaths.Store
+	var labels []string
+	for _, s := range chromepaths.DiscoverForConfig(profileDir).Stores {
+		labels = append(labels, storeLabel(s))
+		if storeLabel(s) == label {
+			matches = append(matches, s)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		sort.Strings(labels)
+		return nil, fmt.Errorf("no browser profile store %q; available: %s", label, strings.Join(labels, ", "))
+	case 1:
+	default:
+		return nil, fmt.Errorf("store %q names %d profile directories; it is ambiguous", label, len(matches))
+	}
+	store := matches[0]
+	key, err := getChromeDecryptKey(store.Browser)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt key for %s: %w", label, err)
+	}
+	bare := strings.TrimPrefix(domain, ".")
+	cookies, err := readCookiesFromStore(store.CookiesPath, "%"+bare, key)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", label, err)
+	}
+	var result []sidecar.Cookie
+	for _, c := range cookies {
+		if cookieWanted(c, bare, matcher) {
+			result = append(result, sidecarCookie(c))
+		}
+	}
+	return result, nil
+}
+
+// cookieWanted reports whether a decrypted profile cookie belongs in the
+// output for the bare domain.
+func cookieWanted(c chrome.Cookie, bare string, matcher *protocol.BlocklistMatcher) bool {
+	return c.Value != "" && hostMatchesDomain(c.HostKey, bare) && (matcher == nil || matcher.ShouldSyncHost(c.HostKey))
+}
+
+func sidecarCookie(c chrome.Cookie) sidecar.Cookie {
+	return sidecar.Cookie{
+		HostKey:    c.HostKey,
+		Name:       c.Name,
+		Value:      c.Value,
+		Path:       c.Path,
+		ExpiresUTC: c.ExpiresUTC,
+		IsSecure:   c.IsSecure != 0,
+		IsHTTPOnly: c.IsHTTPOnly != 0,
+	}
 }
 
 // collectDomainCookiesFromSidecar reads the sidecar at path and returns the
@@ -197,13 +293,7 @@ func collectDomainCookiesFromChrome(domain string, matcher *protocol.BlocklistMa
 			}
 
 			for _, c := range cookies {
-				if c.Value == "" {
-					continue
-				}
-				if !hostMatchesDomain(c.HostKey, bare) {
-					continue
-				}
-				if matcher != nil && !matcher.ShouldSyncHost(c.HostKey) {
+				if !cookieWanted(c, bare, matcher) {
 					continue
 				}
 				cookieKey := c.HostKey + "\x00" + c.Name
@@ -211,15 +301,7 @@ func collectDomainCookiesFromChrome(domain string, matcher *protocol.BlocklistMa
 					continue
 				}
 				seen[cookieKey] = true
-				result = append(result, sidecar.Cookie{
-					HostKey:    c.HostKey,
-					Name:       c.Name,
-					Value:      c.Value,
-					Path:       c.Path,
-					ExpiresUTC: c.ExpiresUTC,
-					IsSecure:   c.IsSecure != 0,
-					IsHTTPOnly: c.IsHTTPOnly != 0,
-				})
+				result = append(result, sidecarCookie(c))
 			}
 		}
 	}
@@ -339,4 +421,5 @@ func emitCookies(w io.Writer, cookies []sidecar.Cookie, asJSON bool) error {
 
 func init() {
 	cookiesCmd.Flags().StringVar(&cookiesDomain, "domain", "", "cookie domain to fetch, e.g. .amazon.com (required)")
+	cookiesCmd.Flags().StringVar(&cookiesStore, "store", "", `read only this browser profile, as doctor lists it, e.g. "dia/Profile 11"`)
 }
