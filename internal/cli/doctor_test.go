@@ -1226,8 +1226,11 @@ func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
 		if c.Severity != SeverityInfo {
 			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
 		}
-		if !strings.Contains(c.Detail, "terminal") || !strings.Contains(c.Detail, "pushed 2m0s ago") {
-			t.Errorf("detail should blame the terminal and cite the push: %q", c.Detail)
+		if !strings.Contains(c.Detail, "macOS privacy rules or a sandbox") || !strings.Contains(c.Detail, "pushed 2m0s ago") {
+			t.Errorf("detail should be neutral and cite the push: %q", c.Detail)
+		}
+		if strings.Contains(c.Detail, "not agentcookie") || strings.Contains(c.Detail, "macOS blocks this terminal") {
+			t.Errorf("detail should not blame macOS or the terminal: %q", c.Detail)
 		}
 		if !strings.Contains(c.Remediation, "Full Disk Access") || !strings.Contains(c.Remediation, "optional") {
 			t.Errorf("remediation should name optional Full Disk Access: %q", c.Remediation)
@@ -1236,8 +1239,15 @@ func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
 
 	t.Run("EPERM with no state is WARN", func(t *testing.T) {
 		setMac(t, true)
-		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, nil); c.Severity != SeverityWarn {
+		c := checkSourceAdapter(cfg, eperm, password, decryptOK, nil)
+		if c.Severity != SeverityWarn {
 			t.Fatalf("got %q, want WARN", c.Severity)
+		}
+		if !strings.Contains(c.Detail, "macOS privacy rules or a sandbox") || strings.Contains(c.Detail, "macOS blocks this terminal") {
+			t.Errorf("WARN detail should be neutral: %q", c.Detail)
+		}
+		if !strings.Contains(c.Remediation, "sandbox") {
+			t.Errorf("remediation should cover the sandbox case: %q", c.Remediation)
 		}
 	})
 

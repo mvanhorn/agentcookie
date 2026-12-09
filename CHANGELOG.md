@@ -6,6 +6,8 @@
 
 - When macOS privacy rules stop the terminal running `agentcookie doctor` from reading the browser's cookie folder ("operation not permitted"), the Source adapter line is now INFO if the daemon pushed within the last 24 hours with no failures, and WARN otherwise. It used to be FAIL and made `doctor` exit 1, although the daemon, which has its own grant, was working. A file that is genuinely missing is still FAIL. The fix names Full Disk Access for the terminal as optional.
 - The Binary install line now also checks `~/.local/bin/agentcookie` and the binary each LaunchAgent runs, marks the copy the daemon runs, and prints the `rm` command for the stale ones. When the daemon's folder is not on `PATH` it adds the `export PATH=...` line too. Nothing is stored or sent differently.
+- The permission-denied wording no longer blames macOS or the terminal: it says the OS denied this process (macOS privacy rules or a sandbox), and the optional fix covers both. Severity is unchanged.
+- Doctor ignores its own binary when it is not an installed copy (for example a scratch build in `/tmp`): it is labelled, never listed for `rm`, and the "on PATH may not be the one your daemon runs" note appears only when the PATH copy really differs from the daemon's. `Daemon binary path` shows INFO instead of a second WARN when `Binary install` already named the daemon's copy.
 
 ### Ardia browser support and cross-browser `profile-sync`
 

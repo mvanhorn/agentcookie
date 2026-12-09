@@ -1048,20 +1048,20 @@ func isTCCDenial(err error) bool {
 	return doctorOnMacOS() && errors.Is(err, fs.ErrPermission)
 }
 
-// permissionDeniedCheck reports the Source adapter line for a macOS privacy
-// denial on path. The daemon runs as a signed app with its own grant, so a
+// permissionDeniedCheck reports the Source adapter line for a permission
+// denial (macOS privacy rules or a sandbox) on path. The daemon runs as a signed app with its own grant, so a
 // terminal that is denied is INFO while the daemon's state shows a recent push
 // with no failures, and WARN when the daemon has not pushed lately or is
 // failing too. Never FAIL.
 func permissionDeniedCheck(path string, st *state.SourceState) Check {
-	remediation := "optional: grant this terminal Full Disk Access in System Settings > Privacy & Security to let doctor read it"
+	remediation := "optional: on macOS, grant this terminal Full Disk Access in System Settings > Privacy & Security; inside a sandbox, run doctor outside it"
 	if st != nil && !st.LastPush.IsZero() {
 		age := time.Since(st.LastPush).Round(time.Second)
 		if age <= 24*time.Hour && st.TotalFailures == 0 && failingSinkLabels(st) == "" {
 			return Check{
 				Name:        "Source adapter",
 				Severity:    SeverityInfo,
-				Detail:      fmt.Sprintf("macOS blocks this terminal (not agentcookie) from reading %s; the daemon pushed %s ago", path, age),
+				Detail:      fmt.Sprintf("the OS denied this process (macOS privacy rules or a sandbox) from reading %s; the daemon pushed %s ago", path, age),
 				Remediation: remediation,
 			}
 		}
@@ -1069,7 +1069,7 @@ func permissionDeniedCheck(path string, st *state.SourceState) Check {
 	return Check{
 		Name:        "Source adapter",
 		Severity:    SeverityWarn,
-		Detail:      fmt.Sprintf("macOS blocks this terminal from reading %s, and the daemon has no recent successful push to show it works", path),
+		Detail:      fmt.Sprintf("the OS denied this process (macOS privacy rules or a sandbox) from reading %s, and the daemon has no recent successful push to show it works", path),
 		Remediation: remediation + "; and check `agentcookie status` for the daemon's own error",
 	}
 }
