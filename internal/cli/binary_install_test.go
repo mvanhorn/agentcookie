@@ -165,7 +165,7 @@ func TestBinaryInstall_SelfNotInstalled(t *testing.T) {
 		if c.Severity != SeverityWarn {
 			t.Fatalf("got %s: %s", c.Severity, c.Detail)
 		}
-		if !strings.Contains(c.Detail, "this doctor's own binary (not installed)") {
+		if !strings.Contains(c.Detail, "this doctor's own binary, not installed") {
 			t.Errorf("detail should label the scratch build: %q", c.Detail)
 		}
 		if strings.Contains(c.Detail, "on PATH may not be") {
@@ -186,6 +186,24 @@ func TestBinaryInstall_SelfNotInstalled(t *testing.T) {
 		}
 	})
 
+	t.Run("no daemon known: scratch build never gets rm for installed copies", func(t *testing.T) {
+		c := binaryInstallCheckWith([]string{daemon, stale}, nil, []string{filepath.Dir(stale)}, scratch)
+		if c.Severity != SeverityWarn || strings.Contains(c.Remediation, "rm ") {
+			t.Fatalf("installed copies are not provably stale without a daemon: %s %q", c.Severity, c.Remediation)
+		}
+		if !strings.Contains(c.Remediation, "run the installed agentcookie ("+stale+")") {
+			t.Errorf("should point at the PATH copy: %q", c.Remediation)
+		}
+	})
+
+	t.Run("no daemon and nothing on PATH still avoids rm", func(t *testing.T) {
+		c := binaryInstallCheckWith([]string{daemon}, nil, nil, scratch)
+		if strings.Contains(c.Remediation, "rm ") || strings.Contains(c.Remediation, "delete the stale copy") ||
+			!strings.Contains(c.Remediation, "not installed") {
+			t.Errorf("got %q", c.Remediation)
+		}
+	})
+
 	t.Run("PATH copy differing from the daemon keeps the PATH clause", func(t *testing.T) {
 		c := binaryInstallCheckWith([]string{daemon, stale}, daemons, []string{filepath.Dir(stale)}, daemon)
 		if !strings.Contains(c.Detail, "on PATH may not be the one your daemon runs") || !strings.Contains(c.Remediation, "rm "+stale) {
@@ -195,7 +213,10 @@ func TestBinaryInstall_SelfNotInstalled(t *testing.T) {
 }
 
 func TestBinaryInstallEval_NamedDaemon(t *testing.T) {
-	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	daemon := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "fresh-build-ccccc")
 	stale := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "stale-build-aaaa")
 	if _, named := binaryInstallEval([]string{daemon, stale}, map[string][]string{daemon: {"sink"}}, nil, ""); !named {

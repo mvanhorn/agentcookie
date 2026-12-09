@@ -579,7 +579,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 			label += " (runs the " + strings.Join(roles, ", ") + " daemon)"
 			namedDaemon = true
 		} else if in.path == selfNotInstalled {
-			label += " (this doctor's own binary (not installed))"
+			label += " (this doctor's own binary, not installed)"
 		} else {
 			stale = append(stale, in.path)
 		}
@@ -594,19 +594,22 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		pathCopy = onPath[0]
 	}
 	remediation := "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon"
-	if len(stale) > 0 && len(stale) < len(infos) {
+	// Only a known daemon copy makes the other copies provably stale; without
+	// one, never suggest rm.
+	if len(stale) > 0 && namedDaemon {
 		remediation = "remove the stale copy: rm " + strings.Join(stale, " ")
 		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
 			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
 		}
-	} else if len(stale) == 0 && selfNotInstalled != "" {
+	} else if selfNotInstalled != "" {
 		installed := pathCopy
 		if len(daemons) > 0 {
 			installed = slices.Sorted(maps.Keys(daemons))[0]
 		}
 		if installed != "" {
-			remediation = fmt.Sprintf("this doctor is a build that is not installed; run the installed agentcookie (%s) for an accurate report, or reinstall from this build", installed)
+			installed = " (" + installed + ")"
 		}
+		remediation = fmt.Sprintf("this doctor is a build that is not installed; run the installed agentcookie%s for an accurate report, or reinstall from this build", installed)
 	}
 	detail := fmt.Sprintf("%d agentcookie binaries differ: %s", len(infos), strings.Join(paths, ", "))
 	if _, pathIsDaemon := daemons[pathCopy]; pathCopy != "" && len(daemons) > 0 && !pathIsDaemon {
