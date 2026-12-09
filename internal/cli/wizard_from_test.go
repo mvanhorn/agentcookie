@@ -72,12 +72,25 @@ func TestPairingInfoWriterShortForm(t *testing.T) {
 }
 
 func TestSinkHandoffCommandFallsBackToIPForm(t *testing.T) {
-	got := sinkHandoffCommand("", "bens-macbook", "100.64.0.1:9998", "ABCD-EFGH-IJKL")
-	if !strings.Contains(got, "--peer bens-macbook") || !strings.Contains(got, "--pair-url http://100.64.0.1:9998/pair") {
-		t.Errorf("fallback should be the explicit IP form: %q", got)
+	got, why := sinkHandoffCommand("", "bens-macbook", "100.64.0.1:9998", "ABCD-EFGH-IJKL")
+	want := "agentcookie wizard install --as sink --peer bens-macbook --code ABCD-EFGH-IJKL --pair-url http://100.64.0.1:9998/pair"
+	if got != want {
+		t.Errorf("fallback should be exactly the runnable IP form (it is stored as sink_run):\n got %q\nwant %q", got, want)
 	}
-	if !strings.Contains(got, "MagicDNS") {
-		t.Errorf("fallback should say why: %q", got)
+	if !strings.Contains(why, "MagicDNS") {
+		t.Errorf("fallback should say why: %q", why)
+	}
+}
+
+// --from always dials port 9998, so a source on another --listen port must
+// print the explicit form or the sink would dial the wrong port.
+func TestSinkHandoffCommandNonDefaultPortUsesIPForm(t *testing.T) {
+	got, why := sinkHandoffCommand("bens-macbook.tail1234.ts.net", "bens-macbook", "100.64.0.1:9000", "ABCD-EFGH-IJKL")
+	if strings.Contains(got, "--from") || !strings.Contains(got, "--pair-url http://100.64.0.1:9000/pair") {
+		t.Errorf("non-9998 listen should use the explicit form: %q", got)
+	}
+	if !strings.Contains(why, "port 9000") {
+		t.Errorf("fallback should say why: %q", why)
 	}
 }
 
@@ -151,6 +164,9 @@ func TestPeerNodeAuthorizer(t *testing.T) {
 			err := peerNodeAuthorizer("nMini", "jamess-mac-mini")(req)
 			if (err != nil) != c.wantErr {
 				t.Errorf("err = %v, wantErr %v", err, c.wantErr)
+			}
+			if err != nil && strings.Contains(err.Error(), "whois down") {
+				t.Errorf("refusal sent to the caller must not carry whois detail: %v", err)
 			}
 		})
 	}

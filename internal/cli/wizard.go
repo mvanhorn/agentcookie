@@ -647,7 +647,11 @@ func beginSourcePairing(ctx context.Context, listen, localName, binPath, logDir 
 	}
 	res, code, err := pairing.RunSourceWithOptions(ctx, listen, localName, infoWriter, pairing.SourceOptions{
 		SinkCommand: func(c pairing.Code) string {
-			return sinkHandoffCommand(from, localName, listen, string(c))
+			cmd, why := sinkHandoffCommand(from, localName, listen, string(c))
+			if why != "" {
+				cmd += "\n    (" + why + ", so this line carries its IP.)"
+			}
+			return cmd
 		},
 		AuthorizeNode: peerNodeAuthorizer(node.ID, wizardPeer),
 	})
@@ -745,8 +749,8 @@ func (p *pairingInfoWriter) Write(data []byte) (int, error) {
 				"code":     code,
 				"peer":     p.peer,
 				"pair_url": fmt.Sprintf("http://%s/pair", p.listen),
-				"sink_run": sinkHandoffCommand(p.from, p.peer, p.listen, code),
 			}
+			info["sink_run"], _ = sinkHandoffCommand(p.from, p.peer, p.listen, code)
 			if p.from != "" {
 				info["from"] = p.from
 			}
@@ -764,12 +768,19 @@ func (p *pairingInfoWriter) Write(data []byte) (int, error) {
 
 // sinkHandoffCommand is the line the operator types on the sink. It names the
 // source by MagicDNS and carries no IP or binary path. Only when Tailscale
-// reports no MagicDNS name does it fall back to the explicit IP form.
-func sinkHandoffCommand(from, localName, listen, code string) string {
-	if from != "" {
-		return fmt.Sprintf("agentcookie wizard install --as sink --from %s --code %s", from, code)
+// reports no MagicDNS name, or --listen moved the port off 9998 (which --from
+// assumes), does it fall back to the explicit IP form, and then why says so.
+// cmd stays a single runnable line because pairing.json stores it as sink_run.
+func sinkHandoffCommand(from, localName, listen, code string) (cmd, why string) {
+	_, port, _ := net.SplitHostPort(listen)
+	if from != "" && port == "9998" {
+		return fmt.Sprintf("agentcookie wizard install --as sink --from %s --code %s", from, code), ""
 	}
-	return fmt.Sprintf("agentcookie wizard install --as sink --peer %s --code %s --pair-url http://%s/pair\n    (Tailscale reported no MagicDNS name for this Mac, so this line carries its IP.)", localName, code, listen)
+	why = "Tailscale reported no MagicDNS name for this Mac"
+	if from != "" {
+		why = "--listen uses port " + port + ", not 9998"
+	}
+	return fmt.Sprintf("agentcookie wizard install --as sink --peer %s --code %s --pair-url http://%s/pair", localName, code, listen), why
 }
 
 // validateWizardFrom checks --from against the other flags.
@@ -816,7 +827,9 @@ func peerNodeAuthorizer(allowedID, peerName string) func(*http.Request) error {
 	return func(r *http.Request) error {
 		node, err := cache.lookup(r.Context(), pairing.ClientIP(r))
 		if err != nil {
-			return fmt.Errorf("cannot identify the calling node: %w", err)
+			// The whois detail stays local; the caller gets a generic refusal.
+			fmt.Fprintf(os.Stderr, "agentcookie wizard: refused /pair from %s: %v\n", pairing.ClientIP(r), err)
+			return errors.New("cannot identify the calling node")
 		}
 		if node.StableID != allowedID {
 			fmt.Fprintf(os.Stderr, "agentcookie wizard: refused /pair from node %s (%s); only %q may pair\n", node.StableID, node.NodeName, peerName)

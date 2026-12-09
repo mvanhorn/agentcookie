@@ -195,10 +195,12 @@ func (s *Status) matchPeers(name string) []*PeerStatus {
 }
 
 // ResolvePeerNode resolves name to exactly one tailnet node, using the same
-// matching as ResolvePeerIP. Offline duplicates are ignored when exactly one
-// matching node is online. Zero or several matches return ErrPeerNotFound or
+// matching as ResolvePeerIP. Zero or several matches return ErrPeerNotFound or
 // ErrAmbiguousPeer, the latter listing each candidate's MagicDNS name and OS
-// so the caller can ask for the exact full name. It never guesses.
+// so the caller can ask for the exact full name. Unlike ResolvePeerIP it does
+// not prefer the online match: HostName is set by the node itself, so a node
+// that renames itself must not win just because the real one looks offline.
+// It never guesses.
 func (s *Status) ResolvePeerNode(name string) (*PeerStatus, error) {
 	if s == nil {
 		return nil, ErrPeerNotFound
@@ -208,15 +210,6 @@ func (s *Status) ResolvePeerNode(name string) (*PeerStatus, error) {
 		return nil, fmt.Errorf("%w: %q", ErrPeerNotFound, name)
 	}
 	if len(matches) > 1 {
-		var online []*PeerStatus
-		for _, p := range matches {
-			if p.Online {
-				online = append(online, p)
-			}
-		}
-		if len(online) == 1 {
-			return online[0], nil
-		}
 		cands := make([]string, 0, len(matches))
 		for _, p := range matches {
 			cands = append(cands, fmt.Sprintf("%s (%s)", strings.TrimSuffix(p.DNSName, "."), p.OS))

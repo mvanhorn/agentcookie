@@ -452,10 +452,11 @@ func TestResolvePeerNode(t *testing.T) {
 		}
 	}
 
-	// A stale offline duplicate does not make the name ambiguous.
-	st.Peer["b"].Online = false
-	if p, err = st.ResolvePeerNode("jamess-mac-mini"); err != nil || p.ID != "nA" {
-		t.Fatalf("offline duplicate ignored: got %v, %v", p, err)
+	// An offline duplicate still makes the name ambiguous: HostName is
+	// self-reported, so the online match must not win by default.
+	st.Peer["a"].Online = false
+	if _, err = st.ResolvePeerNode("jamess-mac-mini"); !errors.Is(err, ErrAmbiguousPeer) {
+		t.Fatalf("offline duplicate: want ErrAmbiguousPeer, got %v", err)
 	}
 
 	if _, err = st.ResolvePeerNode("nope"); !errors.Is(err, ErrPeerNotFound) {
