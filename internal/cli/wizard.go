@@ -708,12 +708,7 @@ func wizardAddSinkToSource(ctx context.Context, binPath, logDir string) error {
 func unresolvedSinkNames(st *tsclient.Status, sinks []config.SinkTarget) []string {
 	var out []string
 	for _, s := range sinks {
-		name := s.Peer
-		if name == "" {
-			if u, err := url.Parse(s.URL); err == nil {
-				name = u.Hostname()
-			}
-		}
+		name := sinkName(s)
 		if name == "" {
 			continue
 		}
@@ -724,20 +719,26 @@ func unresolvedSinkNames(st *tsclient.Status, sinks []config.SinkTarget) []strin
 	return out
 }
 
+// sinkName is the tailnet name a sink is known by: its Peer, or its URL host
+// when Peer is empty. It is "" when neither yields a name.
+func sinkName(s config.SinkTarget) string {
+	if s.Peer != "" {
+		return s.Peer
+	}
+	u, err := url.Parse(s.URL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
 // sinkForNode returns the existing sink that resolves to the tailnet node
 // nodeID, and its name, comparing StableIDs the way the /pair authorizer does.
 // A sink is named by its Peer, or by its URL host when Peer is empty. Sinks
 // that cannot be resolved to one node are skipped.
 func sinkForNode(st *tsclient.Status, sinks []config.SinkTarget, nodeID string) (config.SinkTarget, string, bool) {
 	for _, s := range sinks {
-		name := s.Peer
-		if name == "" {
-			u, err := url.Parse(s.URL)
-			if err != nil {
-				continue
-			}
-			name = u.Hostname()
-		}
+		name := sinkName(s)
 		if name == "" {
 			continue
 		}
