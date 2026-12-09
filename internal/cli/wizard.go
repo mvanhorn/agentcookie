@@ -372,19 +372,9 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 		if keyExists && !wizardRepair {
 			fmt.Fprintf(os.Stderr, "agentcookie wizard: --code given; re-pairing over the existing key for %q\n", wizardPeer)
 		}
-		res, err := pairing.RunSink(ctx, wizardPairURL, pairing.Code(wizardCode), wizardLocalName)
+		res, err := pairSinkAndSave(ctx, common.ConfigDir, wizardPairURL, pairing.Code(wizardCode), wizardLocalName, wizardPeer)
 		if err != nil {
-			return fmt.Errorf("sink pairing: %w", err)
-		}
-		pk := &keystore.PeerKey{
-			Peer:        wizardPeer,
-			Key:         res.Key,
-			PairedAt:    res.PairedAt,
-			Fingerprint: res.Fingerprint,
-			ProtocolVer: pairing.ProtocolVersion,
-		}
-		if err := keystore.Save(common.ConfigDir, pk); err != nil {
-			return fmt.Errorf("save key: %w", err)
+			return err
 		}
 		fmt.Fprintf(os.Stderr, "agentcookie wizard: paired with source %q (fingerprint %s)\n", wizardPeer, res.Fingerprint)
 	}
@@ -423,6 +413,26 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 
 	fmt.Fprintln(os.Stderr, "agentcookie wizard: sink install complete")
 	return nil
+}
+
+// pairSinkAndSave runs the sink-side handshake and only then writes the key,
+// so a wrong, expired or already-spent code leaves any working key in place.
+func pairSinkAndSave(ctx context.Context, configDir, pairURL string, code pairing.Code, localName, peer string) (*pairing.HandshakeResult, error) {
+	res, err := pairing.RunSink(ctx, pairURL, code, localName)
+	if err != nil {
+		return nil, fmt.Errorf("sink pairing: %w", err)
+	}
+	pk := &keystore.PeerKey{
+		Peer:        peer,
+		Key:         res.Key,
+		PairedAt:    res.PairedAt,
+		Fingerprint: res.Fingerprint,
+		ProtocolVer: pairing.ProtocolVersion,
+	}
+	if err := keystore.Save(configDir, pk); err != nil {
+		return nil, fmt.Errorf("save key: %w", err)
+	}
+	return res, nil
 }
 
 // sinkShouldPair reports whether the sink wizard runs the pairing handshake.
@@ -633,6 +643,16 @@ func wizardAddSinkToSource(ctx context.Context, binPath, logDir string) error {
 		pairPeer = existing
 	}
 
+	if !alreadyPaired {
+		// Contract: duplicate detection by node covers sinks that resolve on
+		// the tailnet. Failing closed on the rest would block every add while
+		// any old sink is offline or non-tailnet, so warn and keep the
+		// peer-name and URL checks in buildAddSinkYAML.
+		if names := unresolvedSinkNames(st, cfg.ResolvedSinks()); len(names) > 0 {
+			fmt.Fprintf(os.Stderr, "agentcookie wizard: could not match existing sink(s) %s to a tailnet node, so a duplicate of one of them cannot be ruled out; if %q is one of them, rerun with --repair or fix source.yaml\n", strings.Join(names, ", "), wizardPeer)
+		}
+	}
+
 	newURL := wizardSinkURL
 	if newURL == "" {
 		newURL = fmt.Sprintf("http://%s:9999/sync", wizardPeer)
@@ -680,6 +700,28 @@ func wizardAddSinkToSource(ctx context.Context, binPath, logDir string) error {
 	}
 	fmt.Fprintf(os.Stderr, "agentcookie wizard: appended sink %s (peer %q) to source.yaml; the --watch daemon will fan out to it on the next push\n", newURL, wizardPeer)
 	return nil
+}
+
+// unresolvedSinkNames lists the existing sinks whose name does not resolve to
+// one tailnet node (offline or removed node, Linux sink with a non-tailnet
+// URL). sinkForNode cannot compare them, so --add-sink tells the operator.
+func unresolvedSinkNames(st *tsclient.Status, sinks []config.SinkTarget) []string {
+	var out []string
+	for _, s := range sinks {
+		name := s.Peer
+		if name == "" {
+			if u, err := url.Parse(s.URL); err == nil {
+				name = u.Hostname()
+			}
+		}
+		if name == "" {
+			continue
+		}
+		if _, err := st.ResolvePeerNode(name); err != nil {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // sinkForNode returns the existing sink that resolves to the tailnet node

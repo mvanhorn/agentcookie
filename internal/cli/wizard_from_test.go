@@ -14,8 +14,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mvanhorn/agentcookie/internal/config"
+	"github.com/mvanhorn/agentcookie/internal/keystore"
 	"github.com/mvanhorn/agentcookie/internal/pairing"
 	"github.com/mvanhorn/agentcookie/internal/tsclient"
 )
@@ -410,5 +412,136 @@ func TestBeginSourcePairingRefusesNodeChange(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(filepath.Join(common.ConfigDir, "keys")); len(entries) != 0 {
 		t.Errorf("no key may be written, found %d", len(entries))
+	}
+}
+
+// A successful --repair runs the real source listener and a real sink
+// handshake on loopback (whois stubbed to the checked node), then proves the
+// key is re-filed under the sink's existing name and source.yaml is untouched.
+func TestAddSinkRepairSuccessReplacesKeyAndKeepsSourceYAML(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := ln.Addr().String()
+	ln.Close()
+	sourcePath, orig := addSinkFixture(t, listen)
+	wizardRepair = true
+	t.Cleanup(SetWhoIsForTesting(func(context.Context, string) (*tsclient.WhoIsResult, error) {
+		return &tsclient.WhoIsResult{StableID: "nMini", NodeName: "jamess-mac-mini.tail1.ts.net"}, nil
+	}))
+
+	const existing = "jamess-mac-mini.tail1.ts.net"
+	oldKey := bytes.Repeat([]byte{0x11}, 32)
+	if err := keystoreSaveForTest(common.ConfigDir, existing, oldKey); err != nil {
+		t.Fatal(err)
+	}
+
+	sinkErr := make(chan error, 1)
+	go func() {
+		infoPath := filepath.Join(os.Getenv("HOME"), ".agentcookie", "pairing.json")
+		for i := 0; i < 200; i++ {
+			if b, err := os.ReadFile(infoPath); err == nil {
+				var info map[string]string
+				if json.Unmarshal(b, &info) == nil && info["code"] != "" {
+					_, err := pairing.RunSink(context.Background(), "http://"+listen+"/pair", pairing.Code(info["code"]), "jamess-mac-mini")
+					sinkErr <- err
+					return
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		sinkErr <- errors.New("pairing.json never appeared")
+	}()
+
+	if err := wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir()); err != nil {
+		t.Fatalf("repair: %v", err)
+	}
+	if err := <-sinkErr; err != nil {
+		t.Fatalf("sink handshake: %v", err)
+	}
+	pk, err := keystore.Load(common.ConfigDir, existing)
+	if err != nil {
+		t.Fatalf("key must be filed under the existing sink name: %v", err)
+	}
+	if bytes.Equal(pk.Key, oldKey) {
+		t.Error("repair must replace the key")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(common.ConfigDir, "keys")); len(entries) != 1 {
+		t.Errorf("want exactly one key file, found %d", len(entries))
+	}
+	if got, _ := os.ReadFile(sourcePath); !bytes.Equal(got, orig) {
+		t.Errorf("source.yaml must stay byte-identical:\n%s", got)
+	}
+}
+
+func keystoreSaveForTest(dir, peer string, key []byte) error {
+	return keystore.Save(dir, &keystore.PeerKey{Peer: peer, Key: key, PairedAt: time.Now(), Fingerprint: "old", ProtocolVer: pairing.ProtocolVersion})
+}
+
+// AE5: a failed or spent code on the sink must leave the working key as it was;
+// a good code replaces it. Real handshake against a single-use source handler.
+func TestPairSinkAndSaveKeepsWorkingKeyOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	const peer = "bens-macbook"
+	oldKey := bytes.Repeat([]byte{0x22}, 32)
+	if err := keystoreSaveForTest(dir, peer, oldKey); err != nil {
+		t.Fatal(err)
+	}
+	const good = "ABCD-EFGH"
+	used := false
+	srv := httptest.NewServer(pairing.NewHandler(pairing.HandlerConfig{
+		LocalHostname: "src",
+		Authorize: func(_ *http.Request, req *pairing.SinkRequest) (pairing.Code, string, error) {
+			if !pairing.Code(req.Code).Equal(pairing.Code(good)) {
+				return "", "", &pairing.PairError{Status: http.StatusUnauthorized, Msg: "invalid pairing code"}
+			}
+			if used {
+				return "", "", &pairing.PairError{Status: http.StatusUnauthorized, Msg: "pairing code already used"}
+			}
+			return pairing.Code(good), peer, nil
+		},
+		Complete: func(string, pairing.Code, *pairing.HandshakeResult) error { used = true; return nil },
+	}))
+	defer srv.Close()
+	keyNow := func() []byte {
+		pk, err := keystore.Load(dir, peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pk.Key
+	}
+
+	if _, err := pairSinkAndSave(context.Background(), dir, srv.URL, "WXYZ-WXYZ", "me", peer); err == nil {
+		t.Fatal("invalid code must fail")
+	}
+	if !bytes.Equal(keyNow(), oldKey) {
+		t.Fatal("invalid code replaced the working key")
+	}
+	if _, err := pairSinkAndSave(context.Background(), dir, srv.URL, good, "me", peer); err != nil {
+		t.Fatalf("good code: %v", err)
+	}
+	newKey := keyNow()
+	if bytes.Equal(newKey, oldKey) {
+		t.Fatal("good code must replace the key")
+	}
+	if _, err := pairSinkAndSave(context.Background(), dir, srv.URL, good, "me", peer); err == nil {
+		t.Fatal("spent code must fail")
+	}
+	if !bytes.Equal(keyNow(), newKey) {
+		t.Fatal("spent code replaced the working key")
+	}
+}
+
+func TestUnresolvedSinkNames(t *testing.T) {
+	st := oneMiniStatus()
+	sinks := []config.SinkTarget{
+		{URL: "http://gone.example:9999/sync", Peer: "not-on-the-tailnet"},
+		{URL: "http://10.0.0.5:9999/sync"},
+		{URL: "http://jamess-mac-mini.tail1.ts.net:9999/sync", Peer: "jamess-mac-mini.tail1.ts.net"},
+	}
+	got := unresolvedSinkNames(st, sinks)
+	if len(got) != 2 || got[0] != "not-on-the-tailnet" || got[1] != "10.0.0.5" {
+		t.Errorf("got %v", got)
 	}
 }
