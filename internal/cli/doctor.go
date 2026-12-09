@@ -367,14 +367,14 @@ func buildReport(d doctorDeps) DoctorReport {
 
 	// 13. Binary install. Flags multiple diverging agentcookie binaries so
 	// the on-PATH copy and the daemon's copy don't silently differ.
-	binCheck, binNamedDaemon := binaryInstallReport()
+	binCheck, binNamedDaemons := binaryInstallReport()
 	checks = append(checks, binCheck)
 
 	// 13a. Daemon binary path. Warns if the daemon's configured binary
 	// differs from the binary running doctor. This catches the common
 	// install-time mistake where a LaunchAgent plist points at ~/bin/agentcookie
 	// while the user runs doctor from ~/go/bin/agentcookie, causing confusion.
-	checks = append(checks, deferDaemonBinaryPath(checkDaemonBinaryPath(srcCfg, sinkCfg), binNamedDaemon))
+	checks = append(checks, deferDaemonBinaryPath(checkDaemonBinaryPath(srcCfg, sinkCfg), binNamedDaemons, daemonPathMismatches(srcCfg, sinkCfg)))
 
 	// 13b. Login Items. Whether the LaunchAgents show as "agentcookie" in
 	// System Settings, and whether a wrapped job can still start. WARN at
@@ -460,9 +460,9 @@ func checkSecretCoverage() Check {
 // daemon runs ~/bin/agentcookie). When they differ, the binary a user invokes
 // for status/doctor may not be the one the daemon runs, producing misleading
 // output. WARN, never FAIL.
-// It also reports whether its WARN named a daemon copy, so the Daemon binary
+// It also reports which daemon copies its WARN named, so the Daemon binary
 // path check can avoid a second warning for the same cause.
-func binaryInstallReport() (Check, bool) {
+func binaryInstallReport() (Check, map[string]bool) {
 	home, _ := os.UserHomeDir()
 	candidates := []string{
 		filepath.Join(home, "go", "bin", "agentcookie"),
@@ -516,8 +516,8 @@ func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pa
 }
 
 // binaryInstallEval is the core of binaryInstallCheckWith; the bool reports
-// that a WARN named at least one daemon copy.
-func binaryInstallEval(candidates []string, daemons map[string][]string, pathDirs []string, self string) (Check, bool) {
+// the set of daemon binaries a WARN named (nil when it did not warn).
+func binaryInstallEval(candidates []string, daemons map[string][]string, pathDirs []string, self string) (Check, map[string]bool) {
 	type binInfo struct {
 		path string
 		size int64
@@ -555,7 +555,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	}
 
 	if len(seen) <= 1 {
-		return Check{Name: "Binary install", Severity: SeverityOK, Detail: "single agentcookie binary on this machine"}, false
+		return Check{Name: "Binary install", Severity: SeverityOK, Detail: "single agentcookie binary on this machine"}, nil
 	}
 
 	infos := make([]binInfo, 0, len(seen))
@@ -572,12 +572,12 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	}
 	paths := make([]string, 0, len(infos))
 	var stale []string
-	namedDaemon := false
+	namedDaemons := map[string]bool{}
 	for _, in := range infos {
 		label := in.path
 		if roles := daemons[in.path]; len(roles) > 0 {
 			label += " (runs the " + strings.Join(roles, ", ") + " daemon)"
-			namedDaemon = true
+			namedDaemons[in.path] = true
 		} else if in.path == selfNotInstalled {
 			label += " (this doctor's own binary, not installed)"
 		} else {
@@ -586,7 +586,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		paths = append(paths, label)
 	}
 	if !differ {
-		return Check{Name: "Binary install", Severity: SeverityOK, Detail: fmt.Sprintf("%d identical agentcookie binaries (%s)", len(infos), strings.Join(paths, ", "))}, false
+		return Check{Name: "Binary install", Severity: SeverityOK, Detail: fmt.Sprintf("%d identical agentcookie binaries (%s)", len(infos), strings.Join(paths, ", "))}, nil
 	}
 	// The copy on PATH: the first PATH entry whose agentcookie resolves.
 	pathCopy := ""
@@ -596,7 +596,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	remediation := "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon"
 	// Only a known daemon copy makes the other copies provably stale; without
 	// one, never suggest rm.
-	if len(stale) > 0 && namedDaemon {
+	if len(stale) > 0 && len(namedDaemons) > 0 {
 		remediation = "remove the stale copy: rm " + strings.Join(stale, " ")
 		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
 			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
@@ -620,7 +620,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		Severity:    SeverityWarn,
 		Detail:      detail,
 		Remediation: remediation,
-	}, namedDaemon
+	}, namedDaemons
 }
 
 // daemonDirOffPath returns the directory of the first daemon binary that no
@@ -669,21 +669,8 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 	self, _ = filepath.EvalSymlinks(self)
 
 	var mismatches []string
-
-	// Check source daemon on macOS (Linux doesn't use LaunchAgents).
-	if srcCfg != nil && !config.IsLinux() {
-		daemonPath := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSource})
-		if daemonPath != "" && daemonPath != self {
-			mismatches = append(mismatches, fmt.Sprintf("source daemon: %s", daemonPath))
-		}
-	}
-
-	// Check sink daemon on macOS.
-	if sinkCfg != nil && !config.IsLinux() {
-		daemonPath := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSink})
-		if daemonPath != "" && daemonPath != self {
-			mismatches = append(mismatches, fmt.Sprintf("sink daemon: %s", daemonPath))
-		}
+	for _, m := range daemonMismatches(srcCfg, sinkCfg, self) {
+		mismatches = append(mismatches, m.role+" daemon: "+m.path)
 	}
 
 	if len(mismatches) == 0 {
@@ -702,12 +689,57 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 	}
 }
 
+type daemonMismatch struct{ role, path string }
+
+// daemonMismatches lists the configured daemons whose binary is not self.
+func daemonMismatches(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig, self string) []daemonMismatch {
+	var out []daemonMismatch
+	if config.IsLinux() { // Linux doesn't use LaunchAgents.
+		return out
+	}
+	if srcCfg != nil {
+		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSource}); p != "" && p != self {
+			out = append(out, daemonMismatch{"source", p})
+		}
+	}
+	if sinkCfg != nil {
+		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSink}); p != "" && p != self {
+			out = append(out, daemonMismatch{"sink", p})
+		}
+	}
+	return out
+}
+
+// daemonPathMismatches returns the symlink-resolved binary paths of the
+// daemons the Daemon binary path check flags.
+func daemonPathMismatches(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig) []string {
+	self, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	self, _ = filepath.EvalSymlinks(self)
+	var out []string
+	for _, m := range daemonMismatches(srcCfg, sinkCfg, self) {
+		p := m.path
+		if rp, err := filepath.EvalSymlinks(p); err == nil {
+			p = rp
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // deferDaemonBinaryPath turns a Daemon binary path WARN into INFO when Binary
-// install already warned about the same daemon copy, so one cause gives one
-// warning.
-func deferDaemonBinaryPath(c Check, binaryInstallNamedDaemon bool) Check {
-	if c.Severity != SeverityWarn || !binaryInstallNamedDaemon {
+// install already named every daemon copy the WARN is about, so one cause gives
+// one warning. A mismatched daemon Binary install did not name keeps its WARN.
+func deferDaemonBinaryPath(c Check, named map[string]bool, mismatched []string) Check {
+	if c.Severity != SeverityWarn || len(mismatched) == 0 {
 		return c
+	}
+	for _, p := range mismatched {
+		if !named[p] {
+			return c
+		}
 	}
 	c.Severity = SeverityInfo
 	c.Detail = "same cause as Binary install above: " + c.Detail

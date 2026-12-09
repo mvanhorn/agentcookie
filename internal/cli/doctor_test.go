@@ -1320,16 +1320,25 @@ func TestSourceAdapterDecryptSmoke_PermissionDenied(t *testing.T) {
 
 func TestDeferDaemonBinaryPath(t *testing.T) {
 	warn := Check{Name: "Daemon binary path", Severity: SeverityWarn, Detail: "orig detail", Remediation: "orig fix"}
-	got := deferDaemonBinaryPath(warn, true)
+	named := map[string]bool{"/a/agentcookie": true, "/b/agentcookie": true}
+	got := deferDaemonBinaryPath(warn, named, []string{"/a/agentcookie"})
 	if got.Severity != SeverityInfo || !strings.HasPrefix(got.Detail, "same cause as Binary install") || !strings.Contains(got.Detail, "orig detail") || got.Remediation != "" {
 		t.Errorf("WARN+named should become INFO: %+v", got)
 	}
-	if got := deferDaemonBinaryPath(warn, false); got != warn {
+	if got := deferDaemonBinaryPath(warn, named, []string{"/a/agentcookie", "/b/agentcookie"}); got.Severity != SeverityInfo {
+		t.Errorf("all mismatched daemons named should defer: %+v", got)
+	}
+	if got := deferDaemonBinaryPath(warn, nil, []string{"/a/agentcookie"}); got != warn {
 		t.Errorf("WARN without a named daemon must be unchanged: %+v", got)
+	}
+	// Source and sink daemons with different binaries: Binary install names
+	// only the sink's, so the source daemon's own problem must keep its WARN.
+	if got := deferDaemonBinaryPath(warn, map[string]bool{"/b/agentcookie": true}, []string{"/a/agentcookie", "/b/agentcookie"}); got != warn {
+		t.Errorf("an unnamed mismatched daemon must keep the WARN: %+v", got)
 	}
 	for _, sev := range []Severity{SeverityOK, SeveritySkipped} {
 		ok := Check{Name: "Daemon binary path", Severity: sev, Detail: "x"}
-		if got := deferDaemonBinaryPath(ok, true); got != ok {
+		if got := deferDaemonBinaryPath(ok, named, []string{"/a/agentcookie"}); got != ok {
 			t.Errorf("%s must be unchanged: %+v", sev, got)
 		}
 	}

@@ -219,10 +219,10 @@ func TestBinaryInstallEval_NamedDaemon(t *testing.T) {
 	}
 	daemon := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "fresh-build-ccccc")
 	stale := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "stale-build-aaaa")
-	if _, named := binaryInstallEval([]string{daemon, stale}, map[string][]string{daemon: {"sink"}}, nil, ""); !named {
-		t.Error("WARN naming a daemon copy should report true")
+	if _, named := binaryInstallEval([]string{daemon, stale}, map[string][]string{daemon: {"sink"}}, nil, ""); !named[daemon] || len(named) != 1 {
+		t.Errorf("WARN should name exactly the daemon copy, got %v", named)
 	}
-	if _, named := binaryInstallEval([]string{daemon, stale}, nil, nil, ""); named {
-		t.Error("no daemons: should report false")
+	if _, named := binaryInstallEval([]string{daemon, stale}, nil, nil, ""); len(named) != 0 {
+		t.Errorf("no daemons: should name none, got %v", named)
 	}
 }
