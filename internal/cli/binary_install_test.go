@@ -60,7 +60,12 @@ func TestBinaryInstall_IdenticalOK(t *testing.T) {
 }
 
 func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
-	dir := t.TempDir()
+	// Resolved, because the check reports symlink-resolved paths and macOS
+	// temp dirs sit behind the /var -> /private/var link.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	stale := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "stale-build-aaaa")
 	other := writeBin(t, filepath.Join(dir, ".local", "bin", "agentcookie"), "older-build-b")
 	daemon := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "fresh-build-ccccc")
@@ -90,6 +95,20 @@ func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
 		}
 		if !strings.Contains(c.Remediation, "rm "+stale) {
 			t.Errorf("remediation should still remove the stale copy: %q", c.Remediation)
+		}
+	})
+
+	t.Run("daemon reached through a PATH symlink gets no PATH hint", func(t *testing.T) {
+		link := filepath.Join(dir, "opt", "bin")
+		if err := os.MkdirAll(link, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(daemon, filepath.Join(link, "agentcookie")); err != nil {
+			t.Fatal(err)
+		}
+		c := binaryInstallCheckWith([]string{stale, daemon}, daemons, []string{link})
+		if strings.Contains(c.Remediation, "export PATH") || !strings.Contains(c.Remediation, "rm "+stale) {
+			t.Errorf("symlinked daemon on PATH should only get rm: %q", c.Remediation)
 		}
 	})
 

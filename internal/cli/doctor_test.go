@@ -1292,3 +1292,18 @@ func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
 		}
 	})
 }
+
+// The production decrypt probe goes through SQLite, whose open error does not
+// unwrap to the errno; the probe must still report fs.ErrPermission.
+func TestSourceAdapterDecryptSmoke_PermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	path := filepath.Join(t.TempDir(), "Cookies")
+	if err := os.WriteFile(path, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourceAdapterDecryptSmoke(path, nil); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("want fs.ErrPermission, got %v", err)
+	}
+}

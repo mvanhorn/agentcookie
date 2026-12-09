@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -573,20 +574,24 @@ func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pa
 	}
 }
 
-// daemonDirOffPath returns the first daemon binary directory that is not in
-// pathDirs, or "". A nil pathDirs (PATH unknown) reports nothing.
+// daemonDirOffPath returns the directory of the first daemon binary that no
+// `agentcookie` on pathDirs resolves to, or "". Comparing resolved binaries,
+// not directory strings, keeps a Homebrew-style symlink on PATH (whose target
+// lives in a Cellar directory) from being reported as missing. A nil pathDirs
+// (PATH unknown) reports nothing.
 func daemonDirOffPath(daemons map[string][]string, pathDirs []string) string {
 	if pathDirs == nil {
 		return ""
 	}
-	dirs := make([]string, 0, len(daemons))
-	for p := range daemons {
-		dirs = append(dirs, filepath.Dir(p))
+	onPath := map[string]bool{}
+	for _, d := range pathDirs {
+		if rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie")); err == nil {
+			onPath[rp] = true
+		}
 	}
-	sort.Strings(dirs)
-	for _, d := range dirs {
-		if !slices.Contains(pathDirs, d) {
-			return d
+	for _, p := range slices.Sorted(maps.Keys(daemons)) {
+		if !onPath[p] {
+			return filepath.Dir(p)
 		}
 	}
 	return ""
@@ -1008,6 +1013,13 @@ func permissionDeniedCheck(path string, st *state.SourceState) Check {
 }
 
 func sourceAdapterDecryptSmoke(path string, key []byte) error {
+	// SQLite's open error does not unwrap to the errno behind it, so open the
+	// file first: a macOS privacy denial then surfaces as fs.ErrPermission.
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	f.Close()
 	result, err := chrome.ProbeCookiesFile(path, key, 1)
 	if err != nil {
 		return err
