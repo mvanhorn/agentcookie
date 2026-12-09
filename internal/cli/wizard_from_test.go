@@ -216,29 +216,26 @@ func TestGuardConfigPeerMismatchNamesBothFixes(t *testing.T) {
 }
 
 func TestSinkShouldPair(t *testing.T) {
-	const code, from = "ABCD-EFGH-JKLM", "bens-macbook.tail1.ts.net"
+	const from = "bens-macbook.tail1.ts.net"
 	cases := []struct {
 		keyExists, repair bool
-		code, from        string
-		want, wantErr     bool
+		from              string
+		want              bool
 	}{
-		{false, false, "", "", true, false},
-		{false, true, "", "", true, false},
-		{false, false, code, "", true, false},
-		{true, false, "", "", false, false},
-		{true, false, code, from, true, false},
-		// An explicit --pair-url must not silently replace a working key.
-		{true, false, code, "", false, true},
-		{true, true, code, "", true, false},
-		{true, true, "", "", true, false},
+		{false, false, "", true},
+		{false, true, "", true},
+		{false, false, from, true},
+		// --from means a source is waiting on this node: re-pair.
+		{true, false, from, true},
+		// An explicit --pair-url (install-beta.sh re-runs from shell history)
+		// keeps the working key and skips pairing.
+		{true, false, "", false},
+		{true, true, "", true},
+		{true, true, from, true},
 	}
 	for _, c := range cases {
-		got, err := sinkShouldPair(c.keyExists, c.repair, c.code, c.from)
-		if got != c.want || (err != nil) != c.wantErr {
-			t.Errorf("sinkShouldPair(%v, %v, %q, %q) = %v, %v; want %v, err %v", c.keyExists, c.repair, c.code, c.from, got, err, c.want, c.wantErr)
-		}
-		if err != nil && !strings.Contains(err.Error(), "--repair") {
-			t.Errorf("error must name --repair: %v", err)
+		if got := sinkShouldPair(c.keyExists, c.repair, c.from); got != c.want {
+			t.Errorf("sinkShouldPair(%v, %v, %q) = %v; want %v", c.keyExists, c.repair, c.from, got, c.want)
 		}
 	}
 }
@@ -407,6 +404,60 @@ func TestBeginSourcePairingRefusesNodeChange(t *testing.T) {
 
 	// The name now resolves to nMini, not the node the caller checked.
 	_, _, err = beginSourcePairing(context.Background(), ln.Addr().String(), "bens-macbook", "jamess-mac-mini", "nOther", "/bin/agentcookie", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "changed tailnet node") {
+		t.Fatalf("want node-change refusal, got %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(common.ConfigDir, "keys")); len(entries) != 0 {
+		t.Errorf("no key may be written, found %d", len(entries))
+	}
+}
+
+// Legacy single-sink layout: sink: takes only url, so the advice must point at
+// the top-level peer.hostname, not a per-sink "peer:" key LoadSource rejects.
+func TestAddSinkSharedSecretAdviceForLegacyLayout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sourcePath, _ := addSinkFixture(t, ln.Addr().String())
+	orig := []byte("sink:\n  url: http://jamess-mac-mini:9999/sync\nsecurity:\n  shared_secret: test-only-0123456789abcdef0123456789abcdef\nchrome:\n  db_path: /tmp/Cookies\n")
+	if err := os.WriteFile(sourcePath, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wizardRepair = true
+
+	err = wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "shared secret") || !strings.Contains(err.Error(), "peer.hostname") {
+		t.Fatalf("want top-level peer.hostname advice, got %v", err)
+	}
+	if got, _ := os.ReadFile(sourcePath); !bytes.Equal(got, orig) {
+		t.Errorf("source.yaml changed:\n%s", got)
+	}
+}
+
+// --add-sink must hand beginSourcePairing the node it checked: if --peer
+// resolves to another node on the second status read, it stops before bind.
+func TestAddSinkPassesCheckedNodeToPairing(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addSinkFixture(t, ln.Addr().String())
+	wizardPeer = "studio"
+	moved := oneMiniStatus()
+	moved.Peer["s"] = &tsclient.PeerStatus{ID: "nImpostor", HostName: "studio", DNSName: "studio.tail1.ts.net.", OS: "macOS", Online: true, TailscaleIPs: []string{"100.64.0.7"}}
+	calls := 0
+	t.Cleanup(tsclient.SetStatusForTesting(func(context.Context) (*tsclient.Status, error) {
+		calls++
+		if calls == 1 {
+			return oneMiniStatus(), nil
+		}
+		return moved, nil
+	}))
+
+	err = wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "changed tailnet node") {
 		t.Fatalf("want node-change refusal, got %v", err)
 	}

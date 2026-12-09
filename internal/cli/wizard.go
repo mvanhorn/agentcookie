@@ -362,12 +362,8 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 
 	keyPath, _ := keystore.Path(common.ConfigDir, wizardPeer)
 	keyExists := fileExists(keyPath)
-	doPair, err := sinkShouldPair(keyExists, wizardRepair, wizardCode, wizardFrom)
-	if err != nil {
-		return fmt.Errorf("existing paired key for %q: %w", wizardPeer, err)
-	}
-	if !doPair {
-		fmt.Fprintf(os.Stderr, "agentcookie wizard: existing paired key for %q found; skipping pairing (use --repair to force)\n", wizardPeer)
+	if !sinkShouldPair(keyExists, wizardRepair, wizardFrom) {
+		fmt.Fprintf(os.Stderr, "agentcookie wizard: existing paired key for %q found; ignoring --code and --pair-url and skipping pairing (use --repair to re-pair)\n", wizardPeer)
 	} else {
 		if keyExists && !wizardRepair {
 			fmt.Fprintf(os.Stderr, "agentcookie wizard: --code given; re-pairing over the existing key for %q\n", wizardPeer)
@@ -436,21 +432,13 @@ func pairSinkAndSave(ctx context.Context, configDir, pairURL string, code pairin
 }
 
 // sinkShouldPair reports whether the sink wizard runs the pairing handshake.
-// A --code only exists because a source is waiting for this handshake, so with
-// --from (which dials the named tailnet node) it implies a re-pair even when a
-// key is already on disk. An explicit --pair-url is not tied to a node, so it
-// must not replace a working key without --repair; it errors rather than
-// silently skipping while the source waits.
-func sinkShouldPair(keyExists, repair bool, code, from string) (bool, error) {
-	switch {
-	case !keyExists || repair:
-		return true, nil
-	case code == "":
-		return false, nil
-	case from == "":
-		return false, errors.New("--code with an explicit --pair-url would replace it; add --repair to re-pair")
-	}
-	return true, nil
+// The sink wizard always has a --code. With --from (which dials the named
+// tailnet node) that code means a source is waiting, so it re-pairs even when
+// a key is already on disk. An explicit --pair-url is not tied to a node and
+// install-beta.sh passes it from shell history on every re-run, so with a key
+// on disk it keeps the key and skips pairing unless --repair is set.
+func sinkShouldPair(keyExists, repair bool, from string) bool {
+	return !keyExists || repair || from != ""
 }
 
 // sinkConfigNote says whether the sink wizard wrote sink.yaml or kept the
@@ -632,7 +620,13 @@ func wizardAddSinkToSource(ctx context.Context, binPath, logDir string) error {
 		if match.Peer == "" {
 			// No peer: the sink authenticates with security.shared_secret,
 			// so a key filed under the URL host would never be read.
-			return fmt.Errorf("already a sink as %q, which uses the shared secret instead of a paired key; add \"peer: %s\" to that sink in source.yaml, then rerun with --repair", existing, existing)
+			where := fmt.Sprintf("add \"peer: %s\" to that sink in source.yaml", existing)
+			if len(cfg.Sinks) == 0 {
+				// Legacy single-sink layout: sink: has only url, and the
+				// peer lives at the top level as peer.hostname.
+				where = fmt.Sprintf("set the top-level peer.hostname to %q in source.yaml", existing)
+			}
+			return fmt.Errorf("already a sink as %q, which uses the shared secret instead of a paired key; %s, then rerun with --repair", existing, where)
 		}
 		if !wizardRepair {
 			return fmt.Errorf("already paired as %q; use --repair to re-key", existing)
