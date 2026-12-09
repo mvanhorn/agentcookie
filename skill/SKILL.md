@@ -66,7 +66,7 @@ cat ~/.agentcookie/pairing.json
 
 Extract `code`, `pair_url` and `sink_run` from the JSON output. `sink_run` is the one short line the sink needs. The code expires in 10 minutes and is accepted only from the node named by `--peer`.
 
-If the wizard fails with "pairing port 9998 is already in use", the source's own LaunchAgent holds the port. stopping it is not enough because KeepAlive restarts it. Run `launchctl bootout gui/$(id -u)/dev.agentcookie.source`, rerun the wizard, then run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist` when it finishes.
+If the wizard fails with "pairing port 9998 is already in use", the source's own LaunchAgent holds the port. Stopping it is not enough because KeepAlive restarts it. Run `launchctl bootout gui/$(id -u)/dev.agentcookie.source`, rerun the wizard, then run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist` when it finishes.
 
 ### Step 3: install on the Linux sink
 

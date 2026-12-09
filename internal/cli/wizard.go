@@ -245,7 +245,7 @@ func wizardInstallSource(ctx context.Context, binPath, logDir string) error {
 			return fmt.Errorf("--listen %q: %w", listen, err)
 		}
 		// Write a pairing info file so an SSH'ing agent can grab it.
-		pairingInfo, code, err := beginSourcePairing(ctx, listen, wizardLocalName, wizardPeer, binPath, logDir)
+		pairingInfo, code, err := beginSourcePairing(ctx, listen, wizardLocalName, wizardPeer, "", binPath, logDir)
 		if err != nil {
 			return fmt.Errorf("pairing: %w", err)
 		}
@@ -362,7 +362,11 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 
 	keyPath, _ := keystore.Path(common.ConfigDir, wizardPeer)
 	keyExists := fileExists(keyPath)
-	if !sinkShouldPair(keyExists, wizardRepair, wizardCode) {
+	doPair, err := sinkShouldPair(keyExists, wizardRepair, wizardCode, wizardFrom)
+	if err != nil {
+		return fmt.Errorf("existing paired key for %q: %w", wizardPeer, err)
+	}
+	if !doPair {
 		fmt.Fprintf(os.Stderr, "agentcookie wizard: existing paired key for %q found; skipping pairing (use --repair to force)\n", wizardPeer)
 	} else {
 		if keyExists && !wizardRepair {
@@ -422,10 +426,21 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 }
 
 // sinkShouldPair reports whether the sink wizard runs the pairing handshake.
-// A --code only exists because a source is waiting for this handshake, so it
-// implies a re-pair even when a key is already on disk.
-func sinkShouldPair(keyExists, repair bool, code string) bool {
-	return !keyExists || repair || code != ""
+// A --code only exists because a source is waiting for this handshake, so with
+// --from (which dials the named tailnet node) it implies a re-pair even when a
+// key is already on disk. An explicit --pair-url is not tied to a node, so it
+// must not replace a working key without --repair; it errors rather than
+// silently skipping while the source waits.
+func sinkShouldPair(keyExists, repair bool, code, from string) (bool, error) {
+	switch {
+	case !keyExists || repair:
+		return true, nil
+	case code == "":
+		return false, nil
+	case from == "":
+		return false, errors.New("--code with an explicit --pair-url would replace it; add --repair to re-pair")
+	}
+	return true, nil
 }
 
 // sinkConfigNote says whether the sink wizard wrote sink.yaml or kept the
@@ -602,10 +617,18 @@ func wizardAddSinkToSource(ctx context.Context, binPath, logDir string) error {
 		return fmt.Errorf("resolve --peer %q on the tailnet: %w", wizardPeer, err)
 	}
 	pairPeer := wizardPeer
-	existing, alreadyPaired := sinkForNode(st, cfg.ResolvedSinks(), node.ID)
+	match, existing, alreadyPaired := sinkForNode(st, cfg.ResolvedSinks(), node.ID)
 	if alreadyPaired {
+		if match.Peer == "" {
+			// No peer: the sink authenticates with security.shared_secret,
+			// so a key filed under the URL host would never be read.
+			return fmt.Errorf("already a sink as %q, which uses the shared secret instead of a paired key; add \"peer: %s\" to that sink in source.yaml, then rerun with --repair", existing, existing)
+		}
 		if !wizardRepair {
 			return fmt.Errorf("already paired as %q; use --repair to re-key", existing)
+		}
+		if wizardSinkURL != "" && wizardSinkURL != match.URL {
+			fmt.Fprintf(os.Stderr, "agentcookie wizard: ignoring --sink-url; re-keying keeps the existing sink URL %s\n", match.URL)
 		}
 		pairPeer = existing
 	}
@@ -640,18 +663,18 @@ func wizardAddSinkToSource(ctx context.Context, binPath, logDir string) error {
 		} else if err := validateListenAddr(listen); err != nil {
 			return fmt.Errorf("--listen %q: %w", listen, err)
 		}
-		pairingInfo, code, err := beginSourcePairing(ctx, listen, wizardLocalName, pairPeer, binPath, logDir)
+		pairingInfo, code, err := beginSourcePairing(ctx, listen, wizardLocalName, pairPeer, node.ID, binPath, logDir)
 		if err != nil {
 			return fmt.Errorf("pairing: %w", err)
 		}
 		fmt.Fprintln(os.Stderr, pairingInfo)
+		if alreadyPaired {
+			fmt.Fprintf(os.Stderr, "agentcookie wizard: re-keyed existing sink %q; source.yaml unchanged\n", pairPeer)
+			return nil
+		}
 		fmt.Fprintf(os.Stderr, "agentcookie wizard: paired additional sink %q (code was %s)\n", pairPeer, code)
 	}
 
-	if alreadyPaired {
-		fmt.Fprintf(os.Stderr, "agentcookie wizard: re-keyed existing sink %q; source.yaml unchanged\n", pairPeer)
-		return nil
-	}
 	if err := os.WriteFile(sourcePath, []byte(newYAML), 0o600); err != nil {
 		return fmt.Errorf("write updated source.yaml: %w", err)
 	}
@@ -659,11 +682,11 @@ func wizardAddSinkToSource(ctx context.Context, binPath, logDir string) error {
 	return nil
 }
 
-// sinkForNode returns the name of the existing sink that resolves to the
-// tailnet node nodeID, comparing StableIDs the way the /pair authorizer does.
+// sinkForNode returns the existing sink that resolves to the tailnet node
+// nodeID, and its name, comparing StableIDs the way the /pair authorizer does.
 // A sink is named by its Peer, or by its URL host when Peer is empty. Sinks
 // that cannot be resolved to one node are skipped.
-func sinkForNode(st *tsclient.Status, sinks []config.SinkTarget, nodeID string) (string, bool) {
+func sinkForNode(st *tsclient.Status, sinks []config.SinkTarget, nodeID string) (config.SinkTarget, string, bool) {
 	for _, s := range sinks {
 		name := s.Peer
 		if name == "" {
@@ -677,17 +700,19 @@ func sinkForNode(st *tsclient.Status, sinks []config.SinkTarget, nodeID string) 
 			continue
 		}
 		if n, err := st.ResolvePeerNode(name); err == nil && n.ID == nodeID {
-			return name, true
+			return s, name, true
 		}
 	}
-	return "", false
+	return config.SinkTarget{}, "", false
 }
 
 // beginSourcePairing starts a source-side pairing listener and waits for the
 // sink to connect. Returns a human-readable instruction block (which is also
 // the content of ~/.agentcookie/pairing.json) plus the code, blocking until
-// pairing completes or times out.
-func beginSourcePairing(ctx context.Context, listen, localName, peer, binPath, logDir string) (string, pairing.Code, error) {
+// pairing completes or times out. A non-empty wantNodeID is the node the
+// caller already checked peer against; if peer now resolves elsewhere it
+// stops rather than pair a different node under that name.
+func beginSourcePairing(ctx context.Context, listen, localName, peer, wantNodeID, binPath, logDir string) (string, pairing.Code, error) {
 	pairingInfoPath := filepath.Join(filepath.Dir(common.ConfigDir), ".agentcookie", "pairing.json")
 	_ = pairingInfoPath // computed for symmetry; we write under ~/.agentcookie/
 
@@ -719,6 +744,9 @@ func beginSourcePairing(ctx context.Context, listen, localName, peer, binPath, l
 	node, err := st.ResolvePeerNode(peer)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve --peer %q on the tailnet: %w", peer, err)
+	}
+	if wantNodeID != "" && node.ID != wantNodeID {
+		return "", "", fmt.Errorf("--peer %q changed tailnet node while the wizard ran; rerun it", peer)
 	}
 	res, code, err := pairing.RunSourceWithOptions(ctx, listen, localName, infoWriter, pairing.SourceOptions{
 		SinkCommand: func(c pairing.Code) string {
@@ -925,7 +953,7 @@ func pairListenError(listen string, err error) error {
 	if splitErr != nil {
 		port = listen
 	}
-	return fmt.Errorf("pairing port %s is already in use (usually the source LaunchAgent). stopping it is not enough because KeepAlive restarts it, so unload it, rerun this command, then load it again:\n  launchctl bootout gui/$(id -u)/dev.agentcookie.source\n  ... rerun this command ...\n  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist\n%w", port, err)
+	return fmt.Errorf("pairing port %s is already in use (usually the source LaunchAgent). Stopping it is not enough because KeepAlive restarts it, so unload it, rerun this command, then load it again:\n  launchctl bootout gui/$(id -u)/dev.agentcookie.source\n  ... rerun this command ...\n  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist\n%w", port, err)
 }
 
 func extractCode(text string) string {

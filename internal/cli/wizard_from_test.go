@@ -214,21 +214,29 @@ func TestGuardConfigPeerMismatchNamesBothFixes(t *testing.T) {
 }
 
 func TestSinkShouldPair(t *testing.T) {
+	const code, from = "ABCD-EFGH-JKLM", "bens-macbook.tail1.ts.net"
 	cases := []struct {
 		keyExists, repair bool
-		code              string
-		want              bool
+		code, from        string
+		want, wantErr     bool
 	}{
-		{false, false, "", true},
-		{false, true, "", true},
-		{false, false, "ABCD-EFGH-JKLM", true},
-		{true, false, "", false},
-		{true, false, "ABCD-EFGH-JKLM", true},
-		{true, true, "", true},
+		{false, false, "", "", true, false},
+		{false, true, "", "", true, false},
+		{false, false, code, "", true, false},
+		{true, false, "", "", false, false},
+		{true, false, code, from, true, false},
+		// An explicit --pair-url must not silently replace a working key.
+		{true, false, code, "", false, true},
+		{true, true, code, "", true, false},
+		{true, true, "", "", true, false},
 	}
 	for _, c := range cases {
-		if got := sinkShouldPair(c.keyExists, c.repair, c.code); got != c.want {
-			t.Errorf("sinkShouldPair(%v, %v, %q) = %v, want %v", c.keyExists, c.repair, c.code, got, c.want)
+		got, err := sinkShouldPair(c.keyExists, c.repair, c.code, c.from)
+		if got != c.want || (err != nil) != c.wantErr {
+			t.Errorf("sinkShouldPair(%v, %v, %q, %q) = %v, %v; want %v, err %v", c.keyExists, c.repair, c.code, c.from, got, err, c.want, c.wantErr)
+		}
+		if err != nil && !strings.Contains(err.Error(), "--repair") {
+			t.Errorf("error must name --repair: %v", err)
 		}
 	}
 }
@@ -259,15 +267,15 @@ func TestSinkForNode(t *testing.T) {
 		{URL: "http://gone.example:9999/sync", Peer: "not-on-the-tailnet"},
 		{URL: "http://jamess-mac-mini.tail1.ts.net:9999/sync", Peer: "jamess-mac-mini.tail1.ts.net"},
 	}
-	if name, ok := sinkForNode(st, sinks, "nMini"); !ok || name != "jamess-mac-mini.tail1.ts.net" {
-		t.Errorf("same node: got %q, %v", name, ok)
+	if s, name, ok := sinkForNode(st, sinks, "nMini"); !ok || name != "jamess-mac-mini.tail1.ts.net" || s.URL != sinks[1].URL {
+		t.Errorf("same node: got %q, %+v, %v", name, s, ok)
 	}
-	if name, ok := sinkForNode(st, sinks, "nStudio"); ok {
+	if _, name, ok := sinkForNode(st, sinks, "nStudio"); ok {
 		t.Errorf("different node must not match, got %q", name)
 	}
 	// An empty Peer falls back to the URL host.
 	legacy := []config.SinkTarget{{URL: "http://jamess-mac-mini:9999/sync"}}
-	if name, ok := sinkForNode(st, legacy, "nMini"); !ok || name != "jamess-mac-mini" {
+	if _, name, ok := sinkForNode(st, legacy, "nMini"); !ok || name != "jamess-mac-mini" {
 		t.Errorf("URL host fallback: got %q, %v", name, ok)
 	}
 }
@@ -327,14 +335,80 @@ func TestAddSinkRepairReKeysWithoutAppending(t *testing.T) {
 	sourcePath, orig := addSinkFixture(t, ln.Addr().String())
 	wizardRepair = true
 
-	// The held port makes pairing fail, which proves --repair got past the
-	// duplicate check and tried to pair; nothing may be appended either way.
+	// The held port makes pairing fail at bind, which proves --repair got
+	// past the duplicate check and tried to pair; nothing may be appended.
 	err = wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir())
-	if err == nil || strings.Contains(err.Error(), "already paired") {
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
 		t.Fatalf("--repair must attempt pairing, got %v", err)
 	}
 	got, _ := os.ReadFile(sourcePath)
 	if !bytes.Equal(got, orig) {
 		t.Errorf("source.yaml changed:\n%s", got)
+	}
+}
+
+func TestAddSinkNewMacStillPairs(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sourcePath, orig := addSinkFixture(t, ln.Addr().String())
+	wizardPeer = "studio"
+
+	// A different node is not a duplicate: it reaches the pairing bind.
+	err = wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("a new Mac must attempt pairing, got %v", err)
+	}
+	got, _ := os.ReadFile(sourcePath)
+	if !bytes.Equal(got, orig) {
+		t.Errorf("source.yaml must not change when pairing fails:\n%s", got)
+	}
+}
+
+func TestAddSinkRefusesRepairOfSharedSecretSink(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sourcePath, _ := addSinkFixture(t, ln.Addr().String())
+	// A sink with no peer authenticates with the shared secret, so a key
+	// filed under its URL host would never be read.
+	orig := []byte("sinks:\n  - url: http://jamess-mac-mini:9999/sync\nsecurity:\n  shared_secret: test-only-0123456789abcdef0123456789abcdef\nchrome:\n  db_path: /tmp/Cookies\n")
+	if err := os.WriteFile(sourcePath, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wizardPeer, wizardRepair = "jamess-mac-mini.tail1.ts.net", true
+
+	err = wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "shared secret") || !strings.Contains(err.Error(), `peer: jamess-mac-mini`) {
+		t.Fatalf("want shared-secret refusal, got %v", err)
+	}
+	got, _ := os.ReadFile(sourcePath)
+	if !bytes.Equal(got, orig) {
+		t.Errorf("source.yaml changed:\n%s", got)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(common.ConfigDir, "keys")); len(entries) != 0 {
+		t.Errorf("no key may be written, found %d", len(entries))
+	}
+}
+
+func TestBeginSourcePairingRefusesNodeChange(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	addSinkFixture(t, ln.Addr().String())
+
+	// The name now resolves to nMini, not the node the caller checked.
+	_, _, err = beginSourcePairing(context.Background(), ln.Addr().String(), "bens-macbook", "jamess-mac-mini", "nOther", "/bin/agentcookie", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "changed tailnet node") {
+		t.Fatalf("want node-change refusal, got %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(common.ConfigDir, "keys")); len(entries) != 0 {
+		t.Errorf("no key may be written, found %d", len(entries))
 	}
 }
