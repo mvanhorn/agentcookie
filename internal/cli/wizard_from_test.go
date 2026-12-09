@@ -209,3 +209,33 @@ func TestGuardConfigPeerMismatchNamesBothFixes(t *testing.T) {
 		}
 	}
 }
+
+func TestSinkShouldPair(t *testing.T) {
+	cases := []struct {
+		keyExists, repair bool
+		code              string
+		want              bool
+	}{
+		{false, false, "", true},
+		{false, true, "", true},
+		{false, false, "ABCD-EFGH-JKLM", true},
+		{true, false, "", false},
+		{true, false, "ABCD-EFGH-JKLM", true},
+		{true, true, "", true},
+	}
+	for _, c := range cases {
+		if got := sinkShouldPair(c.keyExists, c.repair, c.code); got != c.want {
+			t.Errorf("sinkShouldPair(%v, %v, %q) = %v, want %v", c.keyExists, c.repair, c.code, got, c.want)
+		}
+	}
+}
+
+func TestSinkConfigNote(t *testing.T) {
+	if got := sinkConfigNote(true, "universal"); !strings.Contains(got, "wrote sink.yaml") || !strings.Contains(got, "universal") {
+		t.Errorf("written note = %q", got)
+	}
+	got := sinkConfigNote(false, "universal")
+	if !strings.Contains(got, "keeping existing sink.yaml") || !strings.Contains(got, "--force") || strings.Contains(got, "rendering") {
+		t.Errorf("kept note = %q", got)
+	}
+}

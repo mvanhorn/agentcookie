@@ -328,7 +328,8 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 	if err := guardConfigPeerMismatch("sink", sinkYAMLPath, wizardPeer); err != nil {
 		return err
 	}
-	if wizardForce || !fileExists(sinkYAMLPath) {
+	renderSinkConfig := wizardForce || !fileExists(sinkYAMLPath)
+	if renderSinkConfig {
 		ip, err := tsclient.RequireTailnetIP(ctx)
 		if err != nil {
 			return fmt.Errorf("detect Tailscale 100.x address for sink listener: %w", err)
@@ -349,6 +350,7 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 			return err
 		}
 	}
+	fmt.Fprintln(os.Stderr, "agentcookie wizard: "+sinkConfigNote(renderSinkConfig, delivery))
 	if err := writeYAMLIfMissing(
 		filepath.Join(common.ConfigDir, "blocklist.yaml"),
 		starterBlocklistYAML(),
@@ -358,9 +360,13 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 	}
 
 	keyPath, _ := keystore.Path(common.ConfigDir, wizardPeer)
-	if fileExists(keyPath) && !wizardRepair {
+	keyExists := fileExists(keyPath)
+	if !sinkShouldPair(keyExists, wizardRepair, wizardCode) {
 		fmt.Fprintf(os.Stderr, "agentcookie wizard: existing paired key for %q found; skipping pairing (use --repair to force)\n", wizardPeer)
 	} else {
+		if keyExists && !wizardRepair {
+			fmt.Fprintf(os.Stderr, "agentcookie wizard: --code given; re-pairing over the existing key for %q\n", wizardPeer)
+		}
 		res, err := pairing.RunSink(ctx, wizardPairURL, pairing.Code(wizardCode), wizardLocalName)
 		if err != nil {
 			return fmt.Errorf("sink pairing: %w", err)
@@ -412,6 +418,22 @@ func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 
 	fmt.Fprintln(os.Stderr, "agentcookie wizard: sink install complete")
 	return nil
+}
+
+// sinkShouldPair reports whether the sink wizard runs the pairing handshake.
+// A --code only exists because a source is waiting for this handshake, so it
+// implies a re-pair even when a key is already on disk.
+func sinkShouldPair(keyExists, repair bool, code string) bool {
+	return !keyExists || repair || code != ""
+}
+
+// sinkConfigNote says whether the sink wizard wrote sink.yaml or kept the
+// existing one.
+func sinkConfigNote(written bool, delivery string) string {
+	if written {
+		return fmt.Sprintf("wrote sink.yaml (%s delivery)", delivery)
+	}
+	return "keeping existing sink.yaml (pass --force to re-render)"
 }
 
 // defaultKeychainTrustBinaries returns kooky-using CLI binaries the wizard
@@ -1144,7 +1166,7 @@ func resolveSinkDeliveryWithKeychain(
 	// asked for universal config without the open, so render universal
 	// and do not attempt the open.
 	if wizardSkipKeychainAccess || wizardSkipKeychainPrompt {
-		fmt.Fprintln(os.Stderr, "agentcookie wizard: keychain open skipped by flag; rendering universal config without opening Chrome Safe Storage (cookie CLIs may prompt until you grant access once)")
+		fmt.Fprintln(os.Stderr, "agentcookie wizard: keychain open skipped by flag; not opening Chrome Safe Storage (cookie CLIs may prompt until you grant access once)")
 		return skipChromeSQLite, cdpEnabled, cdpProfileDir, delivery, false
 	}
 
