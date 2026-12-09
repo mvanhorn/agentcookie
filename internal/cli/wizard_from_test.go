@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/mvanhorn/agentcookie/internal/config"
 	"github.com/mvanhorn/agentcookie/internal/pairing"
 	"github.com/mvanhorn/agentcookie/internal/tsclient"
 )
@@ -237,5 +240,101 @@ func TestSinkConfigNote(t *testing.T) {
 	got := sinkConfigNote(false, "universal")
 	if !strings.Contains(got, "keeping existing sink.yaml") || !strings.Contains(got, "--force") || strings.Contains(got, "rendering") {
 		t.Errorf("kept note = %q", got)
+	}
+}
+
+func oneMiniStatus() *tsclient.Status {
+	return &tsclient.Status{
+		Self: &tsclient.PeerStatus{ID: "self", HostName: "bens-macbook", DNSName: "bens-macbook.tail1.ts.net."},
+		Peer: map[string]*tsclient.PeerStatus{
+			"m": {ID: "nMini", HostName: "jamess-mac-mini", DNSName: "jamess-mac-mini.tail1.ts.net.", OS: "macOS", Online: true, TailscaleIPs: []string{"100.64.0.2"}},
+			"s": {ID: "nStudio", HostName: "studio", DNSName: "studio.tail1.ts.net.", OS: "macOS", Online: true, TailscaleIPs: []string{"100.64.0.4"}},
+		},
+	}
+}
+
+func TestSinkForNode(t *testing.T) {
+	st := oneMiniStatus()
+	sinks := []config.SinkTarget{
+		{URL: "http://gone.example:9999/sync", Peer: "not-on-the-tailnet"},
+		{URL: "http://jamess-mac-mini.tail1.ts.net:9999/sync", Peer: "jamess-mac-mini.tail1.ts.net"},
+	}
+	if name, ok := sinkForNode(st, sinks, "nMini"); !ok || name != "jamess-mac-mini.tail1.ts.net" {
+		t.Errorf("same node: got %q, %v", name, ok)
+	}
+	if name, ok := sinkForNode(st, sinks, "nStudio"); ok {
+		t.Errorf("different node must not match, got %q", name)
+	}
+	// An empty Peer falls back to the URL host.
+	legacy := []config.SinkTarget{{URL: "http://jamess-mac-mini:9999/sync"}}
+	if name, ok := sinkForNode(st, legacy, "nMini"); !ok || name != "jamess-mac-mini" {
+		t.Errorf("URL host fallback: got %q, %v", name, ok)
+	}
+}
+
+// addSinkFixture points the wizard at a temp config dir with one paired sink
+// and a single-node tailnet.
+func addSinkFixture(t *testing.T, listen string) (sourcePath string, orig []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	prevDir := common.ConfigDir
+	common.ConfigDir = dir
+	prevPeer, prevRepair, prevListen, prevURL, prevName := wizardPeer, wizardRepair, wizardListen, wizardSinkURL, wizardLocalName
+	t.Cleanup(func() {
+		common.ConfigDir = prevDir
+		wizardPeer, wizardRepair, wizardListen, wizardSinkURL, wizardLocalName = prevPeer, prevRepair, prevListen, prevURL, prevName
+	})
+	stubTailnet(t, oneMiniStatus(), nil)
+	orig = []byte("sinks:\n  - url: http://jamess-mac-mini.tail1.ts.net:9999/sync\n    peer: jamess-mac-mini.tail1.ts.net\nchrome:\n  db_path: /tmp/Cookies\n")
+	sourcePath = filepath.Join(dir, "source.yaml")
+	if err := os.WriteFile(sourcePath, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wizardPeer, wizardRepair, wizardListen, wizardSinkURL, wizardLocalName = "jamess-mac-mini", false, listen, "", "bens-macbook"
+	return sourcePath, orig
+}
+
+func TestAddSinkRefusesMacAlreadyPairedUnderAnotherName(t *testing.T) {
+	// The test holds the pairing port, so a path that tried to pair would
+	// fail with "already in use" rather than "already paired".
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sourcePath, orig := addSinkFixture(t, ln.Addr().String())
+
+	err = wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), `already paired as "jamess-mac-mini.tail1.ts.net"`) || !strings.Contains(err.Error(), "--repair") {
+		t.Fatalf("want already-paired refusal naming --repair, got %v", err)
+	}
+	got, _ := os.ReadFile(sourcePath)
+	if !bytes.Equal(got, orig) {
+		t.Errorf("source.yaml changed:\n%s", got)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(common.ConfigDir, "keys")); len(entries) != 0 {
+		t.Errorf("no key may be written, found %d", len(entries))
+	}
+}
+
+func TestAddSinkRepairReKeysWithoutAppending(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sourcePath, orig := addSinkFixture(t, ln.Addr().String())
+	wizardRepair = true
+
+	// The held port makes pairing fail, which proves --repair got past the
+	// duplicate check and tried to pair; nothing may be appended either way.
+	err = wizardAddSinkToSource(context.Background(), "/bin/agentcookie", t.TempDir())
+	if err == nil || strings.Contains(err.Error(), "already paired") {
+		t.Fatalf("--repair must attempt pairing, got %v", err)
+	}
+	got, _ := os.ReadFile(sourcePath)
+	if !bytes.Equal(got, orig) {
+		t.Errorf("source.yaml changed:\n%s", got)
 	}
 }
