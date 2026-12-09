@@ -367,13 +367,14 @@ func buildReport(d doctorDeps) DoctorReport {
 
 	// 13. Binary install. Flags multiple diverging agentcookie binaries so
 	// the on-PATH copy and the daemon's copy don't silently differ.
-	checks = append(checks, checkBinaryInstall())
+	binCheck, binNamedDaemon := binaryInstallReport()
+	checks = append(checks, binCheck)
 
 	// 13a. Daemon binary path. Warns if the daemon's configured binary
 	// differs from the binary running doctor. This catches the common
 	// install-time mistake where a LaunchAgent plist points at ~/bin/agentcookie
 	// while the user runs doctor from ~/go/bin/agentcookie, causing confusion.
-	checks = append(checks, checkDaemonBinaryPath(srcCfg, sinkCfg))
+	checks = append(checks, deferDaemonBinaryPath(checkDaemonBinaryPath(srcCfg, sinkCfg), binNamedDaemon))
 
 	// 13b. Login Items. Whether the LaunchAgents show as "agentcookie" in
 	// System Settings, and whether a wrapped job can still start. WARN at
@@ -459,14 +460,8 @@ func checkSecretCoverage() Check {
 // daemon runs ~/bin/agentcookie). When they differ, the binary a user invokes
 // for status/doctor may not be the one the daemon runs, producing misleading
 // output. WARN, never FAIL.
-func checkBinaryInstall() Check {
-	c, _ := binaryInstallReport()
-	return c
-}
-
-// binaryInstallReport is checkBinaryInstall plus whether its WARN named a
-// daemon copy, so the Daemon binary path check can avoid a second warning for
-// the same cause.
+// It also reports whether its WARN named a daemon copy, so the Daemon binary
+// path check can avoid a second warning for the same cause.
 func binaryInstallReport() (Check, bool) {
 	home, _ := os.UserHomeDir()
 	candidates := []string{
@@ -698,6 +693,19 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 		Detail:      fmt.Sprintf("this doctor runs from %s but daemon(s) configured to use: %s", self, strings.Join(mismatches, ", ")),
 		Remediation: "re-run `agentcookie wizard install` from the binary you want the daemon to use, or reinstall to a single location",
 	}
+}
+
+// deferDaemonBinaryPath turns a Daemon binary path WARN into INFO when Binary
+// install already warned about the same daemon copy, so one cause gives one
+// warning.
+func deferDaemonBinaryPath(c Check, binaryInstallNamedDaemon bool) Check {
+	if c.Severity != SeverityWarn || !binaryInstallNamedDaemon {
+		return c
+	}
+	c.Severity = SeverityInfo
+	c.Detail = "same cause as Binary install above: " + c.Detail
+	c.Remediation = ""
+	return c
 }
 
 // extractLaunchAgentBinaryPath reads the plist file for the given spec and

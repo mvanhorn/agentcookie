@@ -1307,3 +1307,20 @@ func TestSourceAdapterDecryptSmoke_PermissionDenied(t *testing.T) {
 		t.Fatalf("want fs.ErrPermission, got %v", err)
 	}
 }
+
+func TestDeferDaemonBinaryPath(t *testing.T) {
+	warn := Check{Name: "Daemon binary path", Severity: SeverityWarn, Detail: "orig detail", Remediation: "orig fix"}
+	got := deferDaemonBinaryPath(warn, true)
+	if got.Severity != SeverityInfo || !strings.HasPrefix(got.Detail, "same cause as Binary install") || !strings.Contains(got.Detail, "orig detail") || got.Remediation != "" {
+		t.Errorf("WARN+named should become INFO: %+v", got)
+	}
+	if got := deferDaemonBinaryPath(warn, false); got != warn {
+		t.Errorf("WARN without a named daemon must be unchanged: %+v", got)
+	}
+	for _, sev := range []Severity{SeverityOK, SeveritySkipped} {
+		ok := Check{Name: "Daemon binary path", Severity: sev, Detail: "x"}
+		if got := deferDaemonBinaryPath(ok, true); got != ok {
+			t.Errorf("%s must be unchanged: %+v", sev, got)
+		}
+	}
+}
