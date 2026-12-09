@@ -349,10 +349,11 @@ macOS sinks are still supported. The wizard works:
 ```bash
 # On the second Mac
 agentcookie wizard install --as sink \
-  --peer <source-mac-hostname> \
-  --code <pairing-code> \
-  --pair-url http://<source-mac>:9998/pair
+  --from <source-mac-tailnet-name> \
+  --code <pairing-code>
 ```
+
+The source's wizard prints this exact line for you, with its own tailnet name, so there is no IP or path to copy. It accepts the code only from the Mac you named with `--peer`. Type the line rather than emailing or pasting it. The explicit `--peer <name> --code <code> --pair-url http://<source-mac>:9998/pair` form still works. If the source's own LaunchAgent holds port 9998, the wizard says so and prints the `launchctl stop` and `launchctl start` commands for `dev.agentcookie.source`. To replace a sink, run `agentcookie sinks remove <old>` first, or pass `--add-sink` to keep both.
 
 The macOS sink writes to Chrome's encrypted SQLite, the plaintext sidecar, and per-CLI adapter session files. It can also run CDP injection into a managed Chrome subprocess. See [docs/quickstart.md](docs/quickstart.md) for the full macOS-to-macOS walkthrough.
 

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 )
@@ -39,9 +40,12 @@ type Status struct {
 type PeerStatus struct {
 	// ID is the node's StableID, the same value WhoIs and Tincan's roster
 	// report.
-	ID             string   `json:"ID"`
-	HostName       string   `json:"HostName"`
-	DNSName        string   `json:"DNSName"`
+	ID       string `json:"ID"`
+	HostName string `json:"HostName"`
+	DNSName  string `json:"DNSName"`
+	// OS is the node's operating system as Tailscale reports it ("macOS",
+	// "linux"). Shown when a name matches several nodes.
+	OS             string   `json:"OS"`
 	TailscaleIPs   []string `json:"TailscaleIPs"`
 	ExitNodeOption bool     `json:"ExitNodeOption"`
 	ExitNode       bool     `json:"ExitNode"`
@@ -172,6 +176,69 @@ var ErrPeerNoIPv4 = errors.New("tsclient: peer has no IPv4 address")
 // the leftover node from the Tailscale admin console.
 var ErrAmbiguousPeer = errors.New("tsclient: multiple online peers match hostname")
 
+// matchPeers returns every peer whose HostName, MagicDNS short name or full
+// DNSName equals name (case-insensitive, trailing dot ignored).
+func (s *Status) matchPeers(name string) []*PeerStatus {
+	target := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+	var matches []*PeerStatus
+	for _, p := range s.Peer {
+		if p == nil {
+			continue
+		}
+		label, _, _ := strings.Cut(p.DNSName, ".")
+		full := strings.ToLower(strings.TrimSuffix(p.DNSName, "."))
+		if strings.EqualFold(p.HostName, target) || strings.EqualFold(label, target) || full == target {
+			matches = append(matches, p)
+		}
+	}
+	return matches
+}
+
+// ResolvePeerNode resolves name to exactly one tailnet node, using the same
+// matching as ResolvePeerIP. Offline duplicates are ignored when exactly one
+// matching node is online. Zero or several matches return ErrPeerNotFound or
+// ErrAmbiguousPeer, the latter listing each candidate's MagicDNS name and OS
+// so the caller can ask for the exact full name. It never guesses.
+func (s *Status) ResolvePeerNode(name string) (*PeerStatus, error) {
+	if s == nil {
+		return nil, ErrPeerNotFound
+	}
+	matches := s.matchPeers(name)
+	if len(matches) == 0 {
+		return nil, fmt.Errorf("%w: %q", ErrPeerNotFound, name)
+	}
+	if len(matches) > 1 {
+		var online []*PeerStatus
+		for _, p := range matches {
+			if p.Online {
+				online = append(online, p)
+			}
+		}
+		if len(online) == 1 {
+			return online[0], nil
+		}
+		cands := make([]string, 0, len(matches))
+		for _, p := range matches {
+			cands = append(cands, fmt.Sprintf("%s (%s)", strings.TrimSuffix(p.DNSName, "."), p.OS))
+		}
+		sort.Strings(cands)
+		return nil, fmt.Errorf("%w: %q matches %d nodes: %s; use the exact full MagicDNS name", ErrAmbiguousPeer, name, len(matches), strings.Join(cands, ", "))
+	}
+	return matches[0], nil
+}
+
+// SelfDNSName returns this machine's MagicDNS name without the trailing dot.
+func SelfDNSName(ctx context.Context) (string, error) {
+	st, err := CurrentStatus(ctx)
+	if err != nil {
+		return "", err
+	}
+	if st == nil || st.Self == nil || st.Self.DNSName == "" {
+		return "", errors.New("tailscale status has no MagicDNS name for this machine")
+	}
+	return strings.TrimSuffix(st.Self.DNSName, "."), nil
+}
+
 // ResolvePeerIP resolves a Tailscale hostname to its 100.x IPv4 address.
 // When multiple peers share the same hostname (a common scenario after
 // Tailscale re-auth creates a new node while the old offline node lingers),
@@ -191,32 +258,7 @@ func (s *Status) ResolvePeerIP(hostname string) (string, error) {
 		return "", ErrPeerNotFound
 	}
 
-	target := strings.ToLower(strings.TrimSpace(hostname))
-	// Strip trailing dot from FQDN if present
-	target = strings.TrimSuffix(target, ".")
-
-	var matches []*PeerStatus
-	for _, p := range s.Peer {
-		if p == nil {
-			continue
-		}
-		// Match against HostName (e.g., "grok-bot-1")
-		if strings.EqualFold(p.HostName, target) {
-			matches = append(matches, p)
-			continue
-		}
-		// Match against DNS name's first label (MagicDNS short name)
-		if label, _, ok := strings.Cut(p.DNSName, "."); ok && strings.EqualFold(label, target) {
-			matches = append(matches, p)
-			continue
-		}
-		// Match against full DNSName (with or without trailing dot)
-		dnsLower := strings.ToLower(strings.TrimSuffix(p.DNSName, "."))
-		if dnsLower == target {
-			matches = append(matches, p)
-			continue
-		}
-	}
+	matches := s.matchPeers(hostname)
 
 	if len(matches) == 0 {
 		return "", fmt.Errorf("%w: %q", ErrPeerNotFound, hostname)

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -30,6 +32,7 @@ var (
 	wizardSinkURL            string
 	wizardCode               string
 	wizardPairURL            string
+	wizardFrom               string
 	wizardRepair             bool
 	wizardForce              bool
 	wizardSkipDaemon         bool
@@ -57,9 +60,14 @@ var wizardCmd = &cobra.Command{
 machine, runnable by an AI agent over SSH or locally, end-to-end.
 
   agentcookie wizard install --as source --peer <sink-hostname>
+  agentcookie wizard install --as sink   --from <source-tailnet-name> \
+                                         --code <pairing-code>
   agentcookie wizard install --as sink   --peer <source-hostname> \
                                          --code <pairing-code>    \
                                          --pair-url <source-pair-url>
+
+The source prints the short --from line for you to type on the sink. The
+explicit --peer/--pair-url form still works.
 
 The source-side run drops configs, starts a pairing listener, writes the
 sink-run command into ~/.agentcookie/pairing.json so an agent can SSH
@@ -98,6 +106,7 @@ func init() {
 	wizardInstallCmd.Flags().StringVar(&wizardSinkURL, "sink-url", "", "[source] override sink URL (default http://<peer>:9999/sync)")
 	wizardInstallCmd.Flags().StringVar(&wizardCode, "code", "", "[sink] pairing code (from source's wizard output)")
 	wizardInstallCmd.Flags().StringVar(&wizardPairURL, "pair-url", "", "[sink] source's pairing URL")
+	wizardInstallCmd.Flags().StringVar(&wizardFrom, "from", "", "[sink] source's tailnet name; derives --peer and --pair-url (do not combine with --pair-url)")
 	wizardInstallCmd.Flags().BoolVar(&wizardRepair, "repair", false, "force a fresh pairing handshake even if a key already exists")
 	wizardInstallCmd.Flags().BoolVar(&wizardForce, "force", false, "overwrite existing source.yaml / sink.yaml / blocklist.yaml")
 	wizardInstallCmd.Flags().BoolVar(&wizardSkipDaemon, "skip-daemon", false, "skip installing the LaunchAgent (configs + pairing only)")
@@ -122,11 +131,28 @@ func runWizardInstall(cmd *cobra.Command, args []string) error {
 	if role != "source" && role != "sink" {
 		return fmt.Errorf("--as is required and must be 'source' or 'sink'")
 	}
+	if err := validateWizardFrom(role, wizardFrom, wizardPairURL); err != nil {
+		return err
+	}
+	if wizardFrom != "" {
+		peer, pairURL, err := resolveSinkFrom(cmd.Context(), wizardFrom)
+		if err != nil {
+			return err
+		}
+		if wizardPeer == "" {
+			wizardPeer = peer
+		}
+		wizardPairURL = pairURL
+	}
 	if wizardPeer == "" {
 		return fmt.Errorf("--peer is required (the OTHER machine's hostname)")
 	}
 	if wizardLocalName == "" {
-		wizardLocalName = pairing.LocalHostname()
+		if dns, err := tsclient.SelfDNSName(cmd.Context()); err == nil {
+			wizardLocalName = dns
+		} else {
+			wizardLocalName = pairing.LocalHostname()
+		}
 	}
 
 	binPath, err := os.Executable()
@@ -599,18 +625,35 @@ func beginSourcePairing(ctx context.Context, listen, localName, binPath, logDir 
 	// RunSource generates the code internally and prints it. We wrap so we can
 	// also write it to a file the SSH'ing agent can grab.
 	codeCh := make(chan pairing.Code, 1)
+	from, _ := tsclient.SelfDNSName(ctx)
 	infoWriter := &pairingInfoWriter{
 		listen:      listen,
 		peer:        localName,
+		from:        from,
 		path:        infoPath,
 		notify:      codeCh,
 		onPlainLine: os.Stderr,
 	}
 
-	res, code, err := pairing.RunSource(ctx, listen, localName, infoWriter)
+	// Accept /pair only from the tailnet node --peer names, resolved before
+	// anything binds. Ambiguous, missing or unqueryable fails closed.
+	st, err := tsclient.CurrentStatus(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve --peer %q on the tailnet: %w", wizardPeer, err)
+	}
+	node, err := st.ResolvePeerNode(wizardPeer)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve --peer %q on the tailnet: %w", wizardPeer, err)
+	}
+	res, code, err := pairing.RunSourceWithOptions(ctx, listen, localName, infoWriter, pairing.SourceOptions{
+		SinkCommand: func(c pairing.Code) string {
+			return sinkHandoffCommand(from, localName, listen, string(c))
+		},
+		AuthorizeNode: peerNodeAuthorizer(node.ID, wizardPeer),
+	})
 	if err != nil {
 		_ = os.Remove(infoPath)
-		return "", code, err
+		return "", code, pairListenError(listen, err)
 	}
 
 	// v0.12.0-beta.2: file the key under the operator-supplied peer
@@ -676,6 +719,9 @@ func guardConfigPeerMismatch(role, path, wantPeer string) error {
 		fmt.Fprintf(os.Stderr, "agentcookie wizard: rewriting %s.yaml peer.hostname %q -> %q (--force)\n", role, existing, wantPeer)
 		return nil
 	}
+	if role == "source" {
+		return fmt.Errorf("existing source.yaml pairs with sink %q but --peer is %q.\n  To replace the old sink: agentcookie sinks remove %s, then run this install again.\n  To keep both sinks: add --add-sink.\n  (--force rewrites peer.hostname but leaves the old sink's key and entry behind.)", existing, wantPeer, existing)
+	}
 	return fmt.Errorf("existing %s.yaml has peer.hostname %q but --peer is %q; pass --force to overwrite (otherwise pair handshake will save a key the running daemon cannot find)", role, existing, wantPeer)
 }
 
@@ -684,6 +730,7 @@ func guardConfigPeerMismatch(role, path, wantPeer string) error {
 type pairingInfoWriter struct {
 	listen      string
 	peer        string
+	from        string // source's MagicDNS name; empty when Tailscale reports none
 	path        string
 	notify      chan<- pairing.Code
 	onPlainLine *os.File
@@ -698,7 +745,10 @@ func (p *pairingInfoWriter) Write(data []byte) (int, error) {
 				"code":     code,
 				"peer":     p.peer,
 				"pair_url": fmt.Sprintf("http://%s/pair", p.listen),
-				"sink_run": fmt.Sprintf("agentcookie wizard install --as sink --peer %s --code %s --pair-url http://%s/pair", p.peer, code, p.listen),
+				"sink_run": sinkHandoffCommand(p.from, p.peer, p.listen, code),
+			}
+			if p.from != "" {
+				info["from"] = p.from
 			}
 			body, _ := json.MarshalIndent(info, "", "  ")
 			_ = os.WriteFile(p.path, body, 0o600)
@@ -710,6 +760,84 @@ func (p *pairingInfoWriter) Write(data []byte) (int, error) {
 		}
 	}
 	return p.onPlainLine.Write(data)
+}
+
+// sinkHandoffCommand is the line the operator types on the sink. It names the
+// source by MagicDNS and carries no IP or binary path. Only when Tailscale
+// reports no MagicDNS name does it fall back to the explicit IP form.
+func sinkHandoffCommand(from, localName, listen, code string) string {
+	if from != "" {
+		return fmt.Sprintf("agentcookie wizard install --as sink --from %s --code %s", from, code)
+	}
+	return fmt.Sprintf("agentcookie wizard install --as sink --peer %s --code %s --pair-url http://%s/pair\n    (Tailscale reported no MagicDNS name for this Mac, so this line carries its IP.)", localName, code, listen)
+}
+
+// validateWizardFrom checks --from against the other flags.
+func validateWizardFrom(role, from, pairURL string) error {
+	if from == "" {
+		return nil
+	}
+	if role != "sink" {
+		return fmt.Errorf("--from only applies with --as sink")
+	}
+	if pairURL != "" {
+		return fmt.Errorf("--from and --pair-url are alternatives: --from derives the pair URL")
+	}
+	return nil
+}
+
+// resolveSinkFrom resolves the source's tailnet name to its 100.x address
+// through Tailscale status (never system DNS) and returns the peer name to
+// file the key under plus the pairing URL. Ambiguous, unknown or unqueryable
+// names fail closed, so the code is never sent to a name nobody verified.
+func resolveSinkFrom(ctx context.Context, from string) (peer, pairURL string, err error) {
+	from = strings.TrimSuffix(strings.TrimSpace(from), ".")
+	hint := "pass --peer, --pair-url and --code explicitly to pair without --from"
+	st, err := tsclient.CurrentStatus(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("--from %q: cannot query Tailscale: %w; %s", from, err, hint)
+	}
+	node, err := st.ResolvePeerNode(from)
+	if err != nil {
+		return "", "", fmt.Errorf("--from %q: %w; %s", from, err, hint)
+	}
+	for _, ip := range node.TailscaleIPs {
+		if tsclient.IsTailnetIP(ip) {
+			return from, fmt.Sprintf("http://%s/pair", net.JoinHostPort(ip, "9998")), nil
+		}
+	}
+	return "", "", fmt.Errorf("--from %q: %w; %s", from, tsclient.ErrPeerNoIPv4, hint)
+}
+
+// peerNodeAuthorizer allows /pair only from the tailnet node with StableID
+// allowedID. A failed lookup refuses too.
+func peerNodeAuthorizer(allowedID, peerName string) func(*http.Request) error {
+	cache := newWhoisCache(time.Now)
+	return func(r *http.Request) error {
+		node, err := cache.lookup(r.Context(), pairing.ClientIP(r))
+		if err != nil {
+			return fmt.Errorf("cannot identify the calling node: %w", err)
+		}
+		if node.StableID != allowedID {
+			fmt.Fprintf(os.Stderr, "agentcookie wizard: refused /pair from node %s (%s); only %q may pair\n", node.StableID, node.NodeName, peerName)
+			return fmt.Errorf("this pairing code is for another node")
+		}
+		return nil
+	}
+}
+
+// pairListenError turns "pairing port already in use" into a plain error that
+// names the port and the commands to free it. The source LaunchAgent holds the
+// port while it serves /pull.
+func pairListenError(listen string, err error) error {
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		return err
+	}
+	_, port, splitErr := net.SplitHostPort(listen)
+	if splitErr != nil {
+		port = listen
+	}
+	return fmt.Errorf("pairing port %s is already in use (usually the source LaunchAgent). Free it, rerun this command, then restart it:\n  launchctl stop dev.agentcookie.source\n  ... rerun the wizard ...\n  launchctl start dev.agentcookie.source\n%w", port, err)
 }
 
 func extractCode(text string) string {

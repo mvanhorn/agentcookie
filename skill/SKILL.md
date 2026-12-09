@@ -42,22 +42,11 @@ Confirm before proceeding. If wrong, ask which is which.
 
 ### Step 2: install on the Mac source
 
-Install the binary if missing:
+Install the binary if missing. Download the release tarball for the platform from https://github.com/mvanhorn/agentcookie/releases/latest, extract it, and on a Mac run its `install-beta.sh` (it verifies the signature and picks the install directory; do not move the binary with `sudo`). Do not assume a path: after installing, `command -v agentcookie` shows where it went. If it is not on `PATH`, add that directory to `PATH` instead of typing the full path in later commands.
 
-```bash
-# Download from GitHub Releases
-curl -LO https://github.com/mvanhorn/agentcookie/releases/download/v1.0.0/agentcookie_1.0.0_darwin_arm64.tar.gz
-tar -xzf agentcookie_1.0.0_darwin_arm64.tar.gz
-sudo mv agentcookie /usr/local/bin/
-```
+Get the exact tailnet name of the other machine from `tailscale status`. If a name matches more than one node, the wizard stops and lists each full MagicDNS name with its OS; rerun with the full name.
 
-Or build from source:
-
-```bash
-go install github.com/mvanhorn/agentcookie/cmd/agentcookie@v1.0.0
-```
-
-Run the source wizard. It blocks until pairing completes:
+Run the source wizard. It blocks until pairing completes, and the code is valid for 10 minutes, so run it in the background or with a tool timeout longer than 10 minutes (a hard kill during pairing can leave the daemon stopped):
 
 ```bash
 agentcookie wizard install --as source --peer <linux-hostname> &
@@ -75,7 +64,9 @@ done
 cat ~/.agentcookie/pairing.json
 ```
 
-Extract `code` and `pair_url` from the JSON output. These are what the sink needs. The code expires in 10 minutes.
+Extract `code`, `pair_url` and `sink_run` from the JSON output. `sink_run` is the one short line the sink needs. The code expires in 10 minutes and is accepted only from the node named by `--peer`.
+
+If the wizard fails with "pairing port 9998 is already in use", the source's own LaunchAgent holds the port. Run `launchctl stop dev.agentcookie.source`, rerun the wizard, then run `launchctl start dev.agentcookie.source` when it finishes.
 
 ### Step 3: install on the Linux sink
 
@@ -84,10 +75,11 @@ Do NOT run `wizard install --as sink` on Linux. The wizard omits the policy file
 Instead, write the config files directly:
 
 ```bash
-# Install the binary
-curl -LO https://github.com/mvanhorn/agentcookie/releases/download/v1.0.0/agentcookie_1.0.0_linux_amd64.tar.gz
-tar -xzf agentcookie_1.0.0_linux_amd64.tar.gz
-sudo mv agentcookie /usr/local/bin/
+# Install the binary: extract the linux tarball from
+# https://github.com/mvanhorn/agentcookie/releases/latest into ~/.local/bin
+mkdir -p ~/.local/bin
+tar -xzf agentcookie_*_linux_amd64.tar.gz -C ~/.local/bin agentcookie
+export PATH="$HOME/.local/bin:$PATH"
 
 # Create config directory
 mkdir -p ~/.config/agentcookie
@@ -160,13 +152,13 @@ For a persistent daemon, write a systemd user unit:
 
 ```bash
 mkdir -p ~/.config/systemd/user/
-cat > ~/.config/systemd/user/agentcookie-sink.service << 'EOF'
+cat > ~/.config/systemd/user/agentcookie-sink.service << EOF
 [Unit]
 Description=agentcookie sink
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/agentcookie sink
+ExecStart=$(command -v agentcookie) sink
 Restart=always
 RestartSec=5
 
@@ -208,21 +200,38 @@ In plain language. Example:
 
 ## Flow: Mac source to Mac sink
 
-For Mac-to-Mac, the wizard works:
+Install agentcookie on both Macs as in Step 2 (release tarball and `install-beta.sh`), and confirm both are on the tailnet. Take the exact names from `tailscale status`; never guess a name or use a raw IP.
 
-```bash
-# On the second Mac
-agentcookie wizard install --as sink \
-  --peer <source-mac-hostname> \
-  --code <pairing-code> \
-  --pair-url http://<source-mac>:9998/pair
-```
+1. On the source Mac, list sinks that are already configured and remove a stale one for the same machine:
+
+   ```bash
+   agentcookie sinks list
+   agentcookie sinks remove <old-sink>
+   ```
+
+   If the source already has a sink and you are adding another Mac, pass `--add-sink` to the wizard instead of removing it. If the wizard says `source.yaml` pairs with a different sink, it names both commands.
+
+2. Run the source wizard (background, or a tool timeout over 10 minutes). If port 9998 is in use, run `launchctl stop dev.agentcookie.source` first and `launchctl start dev.agentcookie.source` afterwards:
+
+   ```bash
+   agentcookie wizard install --as source --add-sink --peer <second-mac-tailnet-name>
+   ```
+
+   It prints one line for the other Mac, for example `agentcookie wizard install --as sink --from <source>.ts.net --code XXXX-XXXX-XXXX`. The source accepts the code only from the node `--peer` names.
+
+3. Give that line to the human to type on the second Mac, or read it to the agent running there. Do not email it, paste it into chat, or save it anywhere shared: it holds a live pairing code.
+
+4. On the second Mac, run the line exactly as printed. The sink looks up `--from` in Tailscale and refuses a name that matches no node or several nodes. The older `--peer <name> --code <code> --pair-url <url>` form still works.
+
+5. The universal Keychain step needs the login password typed by the human. Ask them to type it, or accept degraded delivery (`--skip-chrome-sqlite`). Do not ask for the password or put it in a command.
+
+6. Run `agentcookie doctor` on both Macs. INFO lines are not failures.
 
 The macOS sink writes to Chrome's encrypted SQLite, the plaintext sidecar, and per-CLI adapter session files.
 
 ## What to do if something errors
 
-**`agentcookie: command not found`**: The binary is not on `$PATH`. Either use the full path (`/usr/local/bin/agentcookie`) or add the bin directory to PATH.
+**`agentcookie: command not found`**: The binary is not on `$PATH`. Run `command -v agentcookie` or look in the install directory the installer reported, and add that directory to PATH.
 
 **Sink pairing returns `connection refused`**: Tailscale ACLs may be blocking tailnet-internal traffic on port 9998. Check `tailscale status` shows the source as reachable. If the source is online but unreachable, the user has restrictive ACLs to relax.
 

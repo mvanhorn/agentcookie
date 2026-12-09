@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Pair a second Mac with one short line, no IP or path to copy
+
+`agentcookie wizard install --as sink --from <source-tailnet-name> --code XXXX-XXXX-XXXX` now pairs a sink. It looks `--from` up in Tailscale and dials that node, so there is no IP or `--pair-url` to carry; the old `--peer/--code/--pair-url` form still works. The source wizard prints this line with its own MagicDNS name (and writes it to `~/.agentcookie/pairing.json` as `sink_run`, with a new `from` key), and its default `--local-name` is that name. It accepts `/pair` only from the tailnet node `--peer` names, so a leaked code is useless from any other machine; a `--peer` that matches no node, several nodes, or can't be checked now stops before pairing and lists the candidates. If port 9998 is held, the wizard prints the `launchctl stop` and `launchctl start` commands for `dev.agentcookie.source`. When `source.yaml` pairs with a different sink, the error names `agentcookie sinks remove <old>` and `--add-sink`. `skill/SKILL.md` follows the new flow. The wire format and `ProtocolVersion` are unchanged.
+
 ### Ardia browser support and cross-browser `profile-sync`
 
 - Ardia (`com.ardia.browser`, Chromium 158) is now a supported Chromium-family source browser on macOS using `Ardia Safe Storage`. Set `browser.name: ardia` in `source.yaml`, or pass `--browser ardia` to `cookies`, `export`, `agent-sync`, or `cmux-sync`. Discovery scans `~/Library/Application Support/com.ardia.browser/Chromium` and labels it `ardia` (checked before generic `chromium`) so key lookup uses `Ardia Safe Storage`.

@@ -5,10 +5,13 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -161,4 +164,116 @@ func waitForListen(t *testing.T, addr string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("listener never came up on %s", addr)
+}
+
+// syncBuf is a goroutine-safe writer for capturing the source banner.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func bannerCode(t *testing.T, buf *syncBuf) Code {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, line := range strings.Split(buf.String(), "\n") {
+			if _, after, ok := strings.Cut(line, "pairing code:"); ok {
+				return Code(strings.TrimSpace(after))
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("banner never printed a code")
+	return ""
+}
+
+// TestRunSourceNodeBound covers AE2: a caller the node check refuses gets
+// 403 and does not consume the code; the allowed caller then pairs with the
+// same code. The node check runs before the code check.
+func TestRunSourceNodeBound(t *testing.T) {
+	addr := freeAddr(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var allowed atomic.Bool
+	buf := &syncBuf{}
+	type out struct {
+		res *HandshakeResult
+		err error
+	}
+	done := make(chan out, 1)
+	go func() {
+		res, _, err := RunSourceWithOptions(ctx, addr, "laptop.test", buf, SourceOptions{
+			SinkCommand: func(c Code) string {
+				return "agentcookie wizard install --as sink --from laptop.ts.net --code " + string(c)
+			},
+			AuthorizeNode: func(*http.Request) error {
+				if allowed.Load() {
+					return nil
+				}
+				return errors.New("node not allowed")
+			},
+		})
+		done <- out{res, err}
+	}()
+	waitForListen(t, addr)
+	code := bannerCode(t, buf)
+
+	if !strings.Contains(buf.String(), "--from laptop.ts.net --code "+string(code)) {
+		t.Errorf("banner should print the sink command, got:\n%s", buf.String())
+	}
+
+	// Wrong node, right code: 403, even with a wrong code the node check wins.
+	_, err := RunSink(ctx, "http://"+addr+"/pair", code, "mini.test")
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("wrong node should get 403, got %v", err)
+	}
+	_, err = RunSink(ctx, "http://"+addr+"/pair", Code("WRON-GCOD-EXXX"), "mini.test")
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("wrong node + wrong code should still get 403, got %v", err)
+	}
+
+	// Right node, wrong code: 401.
+	allowed.Store(true)
+	_, err = RunSink(ctx, "http://"+addr+"/pair", Code("WRON-GCOD-EXXX"), "mini.test")
+	if err == nil || !strings.Contains(err.Error(), "invalid pairing code") {
+		t.Fatalf("right node + wrong code should be 401, got %v", err)
+	}
+
+	// Right node, right code: pairs, so the code survived the earlier 403s.
+	res, err := RunSink(ctx, "http://"+addr+"/pair", code, "mini.test")
+	if err != nil {
+		t.Fatalf("right node + right code should pair: %v", err)
+	}
+	if o := <-done; o.err != nil || !bytes.Equal(o.res.Key, res.Key) {
+		t.Fatalf("source side: %+v", o)
+	}
+}
+
+// TestRunSourceDefaultBannerUnchanged keeps the low-level `pair --as source`
+// banner and behavior as they were.
+func TestRunSourceDefaultBannerUnchanged(t *testing.T) {
+	addr := freeAddr(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	buf := &syncBuf{}
+	go func() { _, _, _ = RunSource(ctx, addr, "laptop.test", buf) }()
+	waitForListen(t, addr)
+	code := bannerCode(t, buf)
+	want := "agentcookie pair --as sink --peer laptop.test --pair-url http://" + addr + "/pair --code " + string(code)
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("default banner changed; want %q in:\n%s", want, buf.String())
+	}
 }

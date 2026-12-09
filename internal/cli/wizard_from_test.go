@@ -1,0 +1,190 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/mvanhorn/agentcookie/internal/pairing"
+	"github.com/mvanhorn/agentcookie/internal/tsclient"
+)
+
+func stubTailnet(t *testing.T, st *tsclient.Status, err error) {
+	t.Helper()
+	t.Cleanup(tsclient.SetStatusForTesting(func(context.Context) (*tsclient.Status, error) { return st, err }))
+}
+
+func miniStatus() *tsclient.Status {
+	return &tsclient.Status{
+		Self: &tsclient.PeerStatus{ID: "self", HostName: "bens-macbook", DNSName: "bens-macbook.tail1.ts.net."},
+		Peer: map[string]*tsclient.PeerStatus{
+			"m": {ID: "nMini", HostName: "jamess-mac-mini", DNSName: "jamess-mac-mini.tail1.ts.net.", OS: "macOS", Online: true, TailscaleIPs: []string{"100.64.0.2"}},
+			"t": {ID: "nTsnet", HostName: "jamess-mac-mini", DNSName: "jamess-mac-mini-1.tail1.ts.net.", OS: "linux", Online: true, TailscaleIPs: []string{"100.64.0.3"}},
+			"s": {ID: "nSrc", HostName: "bens-macbook-src", DNSName: "bens-macbook-src.tail1.ts.net.", OS: "macOS", Online: true, TailscaleIPs: []string{"100.64.0.9"}},
+		},
+	}
+}
+
+// AE1: the handoff has the tailnet name and no IP or binary path.
+func TestPairingInfoWriterShortForm(t *testing.T) {
+	dir := t.TempDir()
+	out, err := os.Create(filepath.Join(dir, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	w := &pairingInfoWriter{
+		listen: "100.64.0.1:9998", peer: "bens-macbook", from: "bens-macbook.tail1.ts.net",
+		path: filepath.Join(dir, "pairing.json"), notify: make(chan pairing.Code, 1), onPlainLine: out,
+	}
+	if _, err := w.Write([]byte("  pairing code: ABCD-EFGH-IJKL\n")); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(w.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info map[string]string
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatal(err)
+	}
+	want := "agentcookie wizard install --as sink --from bens-macbook.tail1.ts.net --code ABCD-EFGH-IJKL"
+	if info["sink_run"] != want {
+		t.Errorf("sink_run = %q, want %q", info["sink_run"], want)
+	}
+	if info["from"] != "bens-macbook.tail1.ts.net" {
+		t.Errorf("from = %q", info["from"])
+	}
+	if strings.Contains(info["sink_run"], "100.") || strings.Contains(info["sink_run"], "/bin/") {
+		t.Errorf("sink_run leaks an IP or path: %q", info["sink_run"])
+	}
+	if info["pair_url"] != "http://100.64.0.1:9998/pair" {
+		t.Errorf("pair_url key must stay for compatibility, got %q", info["pair_url"])
+	}
+}
+
+func TestSinkHandoffCommandFallsBackToIPForm(t *testing.T) {
+	got := sinkHandoffCommand("", "bens-macbook", "100.64.0.1:9998", "ABCD-EFGH-IJKL")
+	if !strings.Contains(got, "--peer bens-macbook") || !strings.Contains(got, "--pair-url http://100.64.0.1:9998/pair") {
+		t.Errorf("fallback should be the explicit IP form: %q", got)
+	}
+	if !strings.Contains(got, "MagicDNS") {
+		t.Errorf("fallback should say why: %q", got)
+	}
+}
+
+func TestResolveSinkFrom(t *testing.T) {
+	stubTailnet(t, miniStatus(), nil)
+	peer, url, err := resolveSinkFrom(context.Background(), "bens-macbook-src.tail1.ts.net.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peer != "bens-macbook-src.tail1.ts.net" || url != "http://100.64.0.9:9998/pair" {
+		t.Errorf("got %q %q", peer, url)
+	}
+
+	// Ambiguous: lists both nodes and points at the explicit form.
+	_, _, err = resolveSinkFrom(context.Background(), "jamess-mac-mini")
+	if !errors.Is(err, tsclient.ErrAmbiguousPeer) || !strings.Contains(err.Error(), "--pair-url") {
+		t.Errorf("ambiguous --from: %v", err)
+	}
+	// Unknown name: fails closed, no system DNS fallback.
+	if _, _, err = resolveSinkFrom(context.Background(), "ghost"); !errors.Is(err, tsclient.ErrPeerNotFound) {
+		t.Errorf("unknown --from: %v", err)
+	}
+	// No Tailscale: fails closed.
+	stubTailnet(t, nil, tsclient.ErrNotInstalled)
+	if _, _, err = resolveSinkFrom(context.Background(), "bens-macbook-src"); err == nil {
+		t.Error("no tailscale must fail closed")
+	}
+}
+
+func TestValidateWizardFrom(t *testing.T) {
+	cases := []struct {
+		role, from, pairURL, wantErr string
+	}{
+		{"sink", "src", "", ""},
+		{"sink", "src", "http://x/pair", "--pair-url"},
+		{"source", "src", "", "--as sink"},
+		{"sink", "", "http://x/pair", ""},
+	}
+	for _, c := range cases {
+		err := validateWizardFrom(c.role, c.from, c.pairURL)
+		if (c.wantErr == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.wantErr)) {
+			t.Errorf("%+v: got %v", c, err)
+		}
+	}
+}
+
+// AE2: only the named node passes; a lookup error fails closed.
+func TestPeerNodeAuthorizer(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/pair", nil)
+	req.RemoteAddr = "100.64.0.7:5555"
+	lookup := func(id string, err error) func(context.Context, string) (*tsclient.WhoIsResult, error) {
+		return func(context.Context, string) (*tsclient.WhoIsResult, error) {
+			if err != nil {
+				return nil, err
+			}
+			return &tsclient.WhoIsResult{StableID: id, NodeName: id + ".ts.net"}, nil
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		id      string
+		err     error
+		wantErr bool
+	}{
+		{"right node", "nMini", nil, false},
+		{"other node", "nTsnet", nil, true},
+		{"lookup error", "", errors.New("whois down"), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Cleanup(SetWhoIsForTesting(lookup(c.id, c.err)))
+			err := peerNodeAuthorizer("nMini", "jamess-mac-mini")(req)
+			if (err != nil) != c.wantErr {
+				t.Errorf("err = %v, wantErr %v", err, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestPairListenError(t *testing.T) {
+	inUse := fmt.Errorf("listen 100.64.0.1:9998: %w", syscall.EADDRINUSE)
+	got := pairListenError("100.64.0.1:9998", inUse)
+	for _, want := range []string{"9998", "launchctl stop dev.agentcookie.source", "launchctl start dev.agentcookie.source"} {
+		if !strings.Contains(got.Error(), want) {
+			t.Errorf("port-in-use error missing %q: %v", want, got)
+		}
+	}
+	other := errors.New("boom")
+	if pairListenError("100.64.0.1:9998", other) != other {
+		t.Error("other errors must pass through unchanged")
+	}
+}
+
+func TestGuardConfigPeerMismatchNamesBothFixes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source.yaml")
+	if err := os.WriteFile(path, []byte("peer:\n  hostname: old-mini\nsink:\n  url: http://100.64.0.5:9999/sync\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := wizardForce
+	wizardForce = false
+	defer func() { wizardForce = prev }()
+	err := guardConfigPeerMismatch("source", path, "new-mini")
+	if err == nil {
+		t.Fatal("want error")
+	}
+	for _, want := range []string{"agentcookie sinks remove old-mini", "--add-sink", "--force"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("source mismatch error missing %q: %v", want, err)
+		}
+	}
+}

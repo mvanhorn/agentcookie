@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -414,5 +415,71 @@ func TestCurrentStatusUsesSeam(t *testing.T) {
 	got, err := CurrentStatus(context.Background())
 	if err != nil || got != want {
 		t.Fatalf("CurrentStatus = %v, %v", got, err)
+	}
+}
+
+func nodeStatus() *Status {
+	return &Status{
+		Self: &PeerStatus{ID: "self", HostName: "bens-macbook", DNSName: "bens-macbook.tail1.ts.net.", OS: "macOS"},
+		Peer: map[string]*PeerStatus{
+			"a": {ID: "nA", HostName: "jamess-mac-mini", DNSName: "jamess-mac-mini.tail1.ts.net.", OS: "macOS", Online: true, TailscaleIPs: []string{"100.64.0.2"}},
+			"b": {ID: "nB", HostName: "jamess-mac-mini", DNSName: "jamess-mac-mini-1.tail1.ts.net.", OS: "linux", Online: true, TailscaleIPs: []string{"100.64.0.3"}},
+			"c": {ID: "nC", HostName: "studio", DNSName: "studio.tail1.ts.net.", OS: "macOS", Online: true, TailscaleIPs: []string{"100.64.0.4"}},
+		},
+	}
+}
+
+func TestResolvePeerNode(t *testing.T) {
+	st := nodeStatus()
+
+	p, err := st.ResolvePeerNode("studio")
+	if err != nil || p.ID != "nC" {
+		t.Fatalf("short name: got %v, %v", p, err)
+	}
+	p, err = st.ResolvePeerNode("jamess-mac-mini-1.tail1.ts.net")
+	if err != nil || p.ID != "nB" {
+		t.Fatalf("full DNS name picks the one node: got %v, %v", p, err)
+	}
+
+	// AE3: two online nodes share HostName; the error lists both with OS.
+	_, err = st.ResolvePeerNode("jamess-mac-mini")
+	if !errors.Is(err, ErrAmbiguousPeer) {
+		t.Fatalf("want ErrAmbiguousPeer, got %v", err)
+	}
+	for _, want := range []string{"jamess-mac-mini.tail1.ts.net", "jamess-mac-mini-1.tail1.ts.net", "macOS", "linux"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("ambiguity error missing %q: %v", want, err)
+		}
+	}
+
+	// A stale offline duplicate does not make the name ambiguous.
+	st.Peer["b"].Online = false
+	if p, err = st.ResolvePeerNode("jamess-mac-mini"); err != nil || p.ID != "nA" {
+		t.Fatalf("offline duplicate ignored: got %v, %v", p, err)
+	}
+
+	if _, err = st.ResolvePeerNode("nope"); !errors.Is(err, ErrPeerNotFound) {
+		t.Fatalf("want ErrPeerNotFound, got %v", err)
+	}
+}
+
+func TestSelfDNSName(t *testing.T) {
+	restore := SetStatusForTesting(func(context.Context) (*Status, error) { return nodeStatus(), nil })
+	defer restore()
+	got, err := SelfDNSName(context.Background())
+	if err != nil || got != "bens-macbook.tail1.ts.net" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+
+	restore2 := SetStatusForTesting(func(context.Context) (*Status, error) { return &Status{Self: &PeerStatus{}}, nil })
+	defer restore2()
+	if _, err := SelfDNSName(context.Background()); err == nil {
+		t.Fatal("no MagicDNS name must error")
+	}
+
+	restore3 := SetStatusForTesting(func(context.Context) (*Status, error) { return nil, ErrNotInstalled })
+	defer restore3()
+	if _, err := SelfDNSName(context.Background()); err == nil {
+		t.Fatal("no Tailscale must error")
 	}
 }

@@ -246,6 +246,24 @@ func writePairError(rw http.ResponseWriter, err error, fallback int) {
 // RunSource starts the source-side listener, prints the code, waits for the
 // sink to connect. Returns the derived key + peer info on success.
 func RunSource(ctx context.Context, listenAddr, localHostname string, w io.Writer) (*HandshakeResult, Code, error) {
+	return RunSourceWithOptions(ctx, listenAddr, localHostname, w, SourceOptions{})
+}
+
+// SourceOptions tunes RunSourceWithOptions. The zero value is RunSource.
+type SourceOptions struct {
+	// SinkCommand, when set, builds the line the banner tells the operator
+	// to run on the sink, instead of the default `pair --as sink` line.
+	SinkCommand func(code Code) string
+	// AuthorizeNode, when set, runs before the code is compared. A non-nil
+	// error refuses the request with 403 and leaves the code usable, so a
+	// caller from the wrong tailnet node cannot burn or learn about it.
+	// Lookup failures must return an error: it fails closed.
+	AuthorizeNode func(r *http.Request) error
+}
+
+// RunSourceWithOptions is RunSource with an optional sink-command line and an
+// optional per-request node check.
+func RunSourceWithOptions(ctx context.Context, listenAddr, localHostname string, w io.Writer, opts SourceOptions) (*HandshakeResult, Code, error) {
 	code, err := NewCode()
 	if err != nil {
 		return nil, "", err
@@ -258,6 +276,11 @@ func RunSource(ctx context.Context, listenAddr, localHostname string, w io.Write
 	mux.Handle("/pair", NewHandler(HandlerConfig{
 		LocalHostname: localHostname,
 		Authorize: func(r *http.Request, req *SinkRequest) (Code, string, error) {
+			if opts.AuthorizeNode != nil {
+				if err := opts.AuthorizeNode(r); err != nil {
+					return "", "", &PairError{Status: http.StatusForbidden, Msg: "pairing refused: " + err.Error()}
+				}
+			}
 			if !Code(req.Code).Equal(code) {
 				return "", "", &PairError{Status: http.StatusUnauthorized, Msg: "invalid pairing code"}
 			}
@@ -291,7 +314,12 @@ func RunSource(ctx context.Context, listenAddr, localHostname string, w io.Write
 	fmt.Fprintln(w, "  listening on:", listenAddr)
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  Run this on the sink machine within", PairTimeout)
-	fmt.Fprintf(w, "    agentcookie pair --as sink --peer %s --pair-url http://%s/pair --code %s\n", localHostname, listenAddr, code)
+	if opts.SinkCommand != nil {
+		fmt.Fprintf(w, "    %s\n", opts.SinkCommand(code))
+		fmt.Fprintln(w, "  Type it on that Mac, or say it to the agent there. Do not email it or paste it into a shared channel.")
+	} else {
+		fmt.Fprintf(w, "    agentcookie pair --as sink --peer %s --pair-url http://%s/pair --code %s\n", localHostname, listenAddr, code)
+	}
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "  Waiting for sink...")
 

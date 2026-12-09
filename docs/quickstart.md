@@ -67,6 +67,8 @@ agentcookie pair (source side)
   Waiting for sink...
 ```
 
+Using `agentcookie wizard install` instead of `pair`? The source prints one line, `agentcookie wizard install --as sink --from <source-tailnet-name> --code <code>`, to type on the sink. See the README's "macOS sink" section.
+
 On the sink:
 
 ```
