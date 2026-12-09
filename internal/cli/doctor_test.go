@@ -1203,8 +1203,8 @@ func TestCheckSourceAdapterGecko(t *testing.T) {
 	})
 }
 
-// TestCheckSourceAdapter_PermissionDenied covers R10 / AE5: on macOS, a TCC
-// denial reading the browser profile is the terminal's limit, not a FAIL.
+// On macOS, a TCC denial reading the browser profile is the terminal's limit,
+// not a FAIL.
 func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
 	password := func(chrome.Browser) (string, error) { return "safe-storage-password", nil }
 	decryptOK := func(string, []byte) error { return nil }

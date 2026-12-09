@@ -489,7 +489,7 @@ func launchAgentBinaries() map[string][]string {
 	if !doctorOnMacOS() {
 		return out
 	}
-	for _, role := range []launchd.Role{launchd.RoleSource, launchd.RoleSink, launchd.RoleCmuxSync, launchd.RoleProfileKeepalive} {
+	for _, role := range managedRoles {
 		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: role}); p != "" {
 			out[p] = append(out[p], string(role))
 		}
@@ -561,7 +561,7 @@ func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pa
 	remediation := "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon"
 	if len(stale) > 0 && len(stale) < len(infos) {
 		remediation = "remove the stale copy: rm " + strings.Join(stale, " ")
-		if dir, ok := daemonDirOffPath(daemons, pathDirs); ok {
+		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
 			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
 		}
 	}
@@ -574,10 +574,10 @@ func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pa
 }
 
 // daemonDirOffPath returns the first daemon binary directory that is not in
-// pathDirs. A nil pathDirs (PATH unknown) reports nothing.
-func daemonDirOffPath(daemons map[string][]string, pathDirs []string) (string, bool) {
+// pathDirs, or "". A nil pathDirs (PATH unknown) reports nothing.
+func daemonDirOffPath(daemons map[string][]string, pathDirs []string) string {
 	if pathDirs == nil {
-		return "", false
+		return ""
 	}
 	dirs := make([]string, 0, len(daemons))
 	for p := range daemons {
@@ -586,10 +586,10 @@ func daemonDirOffPath(daemons map[string][]string, pathDirs []string) (string, b
 	sort.Strings(dirs)
 	for _, d := range dirs {
 		if !slices.Contains(pathDirs, d) {
-			return d, true
+			return d
 		}
 	}
-	return "", false
+	return ""
 }
 
 // checkDaemonBinaryPath warns if the daemon's configured binary differs from
@@ -885,7 +885,7 @@ func checkSourceAdapter(
 	}
 	if err := cookiesExists(srcCfg.Chrome.DBPath); err != nil {
 		if isTCCDenial(err) {
-			return permissionDeniedCheck("Source adapter", srcCfg.Chrome.DBPath, srcState)
+			return permissionDeniedCheck(srcCfg.Chrome.DBPath, srcState)
 		}
 		return Check{
 			Name:        "Source adapter",
@@ -914,7 +914,7 @@ func checkSourceAdapter(
 	}
 	if err := decryptSmoke(srcCfg.Chrome.DBPath, key); err != nil {
 		if isTCCDenial(err) {
-			return permissionDeniedCheck("Source adapter", srcCfg.Chrome.DBPath, srcState)
+			return permissionDeniedCheck(srcCfg.Chrome.DBPath, srcState)
 		}
 		if errors.Is(err, errSourceAdapterNoEncryptedCookies) {
 			return Check{
@@ -943,7 +943,7 @@ func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(pat
 	path := srcCfg.Chrome.DBPath
 	if err := cookiesExists(path); err != nil {
 		if isTCCDenial(err) {
-			return permissionDeniedCheck("Source adapter", path, srcState)
+			return permissionDeniedCheck(path, srcState)
 		}
 		return Check{
 			Name:        "Source adapter",
@@ -955,7 +955,7 @@ func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(pat
 	cookies, err := gecko.ReadCookies(path, time.Now())
 	if err != nil {
 		if isTCCDenial(err) {
-			return permissionDeniedCheck("Source adapter", path, srcState)
+			return permissionDeniedCheck(path, srcState)
 		}
 		return Check{
 			Name:        "Source adapter",
@@ -981,17 +981,18 @@ func isTCCDenial(err error) bool {
 	return doctorOnMacOS() && errors.Is(err, fs.ErrPermission)
 }
 
-// permissionDeniedCheck reports a macOS privacy denial on path. The daemon
-// runs as a signed app with its own grant, so a terminal that is denied is
-// INFO while the daemon's state shows a recent push with no failures, and
-// WARN when the daemon has not pushed lately or is failing too. Never FAIL.
-func permissionDeniedCheck(name, path string, st *state.SourceState) Check {
+// permissionDeniedCheck reports the Source adapter line for a macOS privacy
+// denial on path. The daemon runs as a signed app with its own grant, so a
+// terminal that is denied is INFO while the daemon's state shows a recent push
+// with no failures, and WARN when the daemon has not pushed lately or is
+// failing too. Never FAIL.
+func permissionDeniedCheck(path string, st *state.SourceState) Check {
 	remediation := "optional: grant this terminal Full Disk Access in System Settings > Privacy & Security to let doctor read it"
 	if st != nil && !st.LastPush.IsZero() {
 		age := time.Since(st.LastPush).Round(time.Second)
 		if age <= 24*time.Hour && st.TotalFailures == 0 && failingSinkLabels(st) == "" {
 			return Check{
-				Name:        name,
+				Name:        "Source adapter",
 				Severity:    SeverityInfo,
 				Detail:      fmt.Sprintf("macOS blocks this terminal (not agentcookie) from reading %s; the daemon pushed %s ago", path, age),
 				Remediation: remediation,
@@ -999,7 +1000,7 @@ func permissionDeniedCheck(name, path string, st *state.SourceState) Check {
 		}
 	}
 	return Check{
-		Name:        name,
+		Name:        "Source adapter",
 		Severity:    SeverityWarn,
 		Detail:      fmt.Sprintf("macOS blocks this terminal from reading %s, and the daemon has no recent successful push to show it works", path),
 		Remediation: remediation + "; and check `agentcookie status` for the daemon's own error",
