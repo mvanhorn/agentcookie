@@ -850,7 +850,7 @@ func pairListenError(listen string, err error) error {
 	if splitErr != nil {
 		port = listen
 	}
-	return fmt.Errorf("pairing port %s is already in use (usually the source LaunchAgent). Free it, rerun this command, then restart it:\n  launchctl stop dev.agentcookie.source\n  ... rerun the wizard ...\n  launchctl start dev.agentcookie.source\n%w", port, err)
+	return fmt.Errorf("pairing port %s is already in use (usually the source LaunchAgent). stopping it is not enough because KeepAlive restarts it, so unload it, rerun this command, then load it again:\n  launchctl bootout gui/$(id -u)/dev.agentcookie.source\n  ... rerun this command ...\n  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist\n%w", port, err)
 }
 
 func extractCode(text string) string {

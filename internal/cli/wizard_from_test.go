@@ -175,9 +175,14 @@ func TestPeerNodeAuthorizer(t *testing.T) {
 func TestPairListenError(t *testing.T) {
 	inUse := fmt.Errorf("listen 100.64.0.1:9998: %w", syscall.EADDRINUSE)
 	got := pairListenError("100.64.0.1:9998", inUse)
-	for _, want := range []string{"9998", "launchctl stop dev.agentcookie.source", "launchctl start dev.agentcookie.source"} {
+	for _, want := range []string{"9998", "launchctl bootout gui/$(id -u)/dev.agentcookie.source", "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist", "KeepAlive"} {
 		if !strings.Contains(got.Error(), want) {
 			t.Errorf("port-in-use error missing %q: %v", want, got)
+		}
+	}
+	for _, bad := range []string{"launchctl stop", "launchctl start"} {
+		if strings.Contains(got.Error(), bad) {
+			t.Errorf("port-in-use error must not advise %q (KeepAlive restarts the daemon): %v", bad, got)
 		}
 	}
 	other := errors.New("boom")

@@ -66,7 +66,7 @@ cat ~/.agentcookie/pairing.json
 
 Extract `code`, `pair_url` and `sink_run` from the JSON output. `sink_run` is the one short line the sink needs. The code expires in 10 minutes and is accepted only from the node named by `--peer`.
 
-If the wizard fails with "pairing port 9998 is already in use", the source's own LaunchAgent holds the port. Run `launchctl stop dev.agentcookie.source`, rerun the wizard, then run `launchctl start dev.agentcookie.source` when it finishes.
+If the wizard fails with "pairing port 9998 is already in use", the source's own LaunchAgent holds the port. stopping it is not enough because KeepAlive restarts it. Run `launchctl bootout gui/$(id -u)/dev.agentcookie.source`, rerun the wizard, then run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist` when it finishes.
 
 ### Step 3: install on the Linux sink
 
@@ -211,7 +211,7 @@ Install agentcookie on both Macs as in Step 2 (release tarball and `install-beta
 
    If the source already has a sink and you are adding another Mac, pass `--add-sink` to the wizard instead of removing it. If the wizard says `source.yaml` pairs with a different sink, it names both commands.
 
-2. Run the source wizard (background, or a tool timeout over 10 minutes). If port 9998 is in use, run `launchctl stop dev.agentcookie.source` first and `launchctl start dev.agentcookie.source` afterwards:
+2. Run the source wizard (background, or a tool timeout over 10 minutes). If port 9998 is in use, run `launchctl bootout gui/$(id -u)/dev.agentcookie.source` first (stopping it is not enough because KeepAlive restarts it) and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist` afterwards:
 
    ```bash
    agentcookie wizard install --as source --add-sink --peer <second-mac-tailnet-name>
