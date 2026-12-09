@@ -455,7 +455,7 @@ func checkSecretCoverage() Check {
 	}
 }
 
-// checkBinaryInstall catches the footgun where multiple agentcookie binaries
+// binaryInstallReport catches the footgun where multiple agentcookie binaries
 // exist on the machine (e.g. ~/go/bin/agentcookie stale on PATH while the
 // daemon runs ~/bin/agentcookie). When they differ, the binary a user invokes
 // for status/doctor may not be the one the daemon runs, producing misleading
@@ -499,7 +499,7 @@ func launchAgentBinaries() map[string][]string {
 	return out
 }
 
-// binaryInstallCheckFrom is the testable core of checkBinaryInstall over an
+// binaryInstallCheckFrom is the testable core of binaryInstallReport over an
 // explicit candidate list (so tests don't depend on the host's real PATH).
 func binaryInstallCheckFrom(candidates []string) Check {
 	return binaryInstallCheckWith(candidates, nil, nil, "")
@@ -590,11 +590,8 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	}
 	// The copy on PATH: the first PATH entry whose agentcookie resolves.
 	pathCopy := ""
-	for _, d := range pathDirs {
-		if rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie")); err == nil {
-			pathCopy = rp
-			break
-		}
+	if onPath := agentcookiesOnPath(pathDirs); len(onPath) > 0 {
+		pathCopy = onPath[0]
 	}
 	remediation := "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon"
 	if len(stale) > 0 && len(stale) < len(infos) {
@@ -632,18 +629,25 @@ func daemonDirOffPath(daemons map[string][]string, pathDirs []string) string {
 	if pathDirs == nil {
 		return ""
 	}
-	onPath := map[string]bool{}
-	for _, d := range pathDirs {
-		if rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie")); err == nil {
-			onPath[rp] = true
-		}
-	}
+	onPath := agentcookiesOnPath(pathDirs)
 	for _, p := range slices.Sorted(maps.Keys(daemons)) {
-		if !onPath[p] {
+		if !slices.Contains(onPath, p) {
 			return filepath.Dir(p)
 		}
 	}
 	return ""
+}
+
+// agentcookiesOnPath returns the symlink-resolved agentcookie in each of
+// pathDirs that has one, in PATH order.
+func agentcookiesOnPath(pathDirs []string) []string {
+	var out []string
+	for _, d := range pathDirs {
+		if rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie")); err == nil {
+			out = append(out, rp)
+		}
+	}
+	return out
 }
 
 // checkDaemonBinaryPath warns if the daemon's configured binary differs from
@@ -1049,10 +1053,10 @@ func isTCCDenial(err error) bool {
 }
 
 // permissionDeniedCheck reports the Source adapter line for a permission
-// denial (macOS privacy rules or a sandbox) on path. The daemon runs as a signed app with its own grant, so a
-// terminal that is denied is INFO while the daemon's state shows a recent push
-// with no failures, and WARN when the daemon has not pushed lately or is
-// failing too. Never FAIL.
+// denial (macOS privacy rules or a sandbox) on path. The daemon runs as a
+// signed app with its own grant, so a terminal that is denied is INFO while
+// the daemon's state shows a recent push with no failures, and WARN when the
+// daemon has not pushed lately or is failing too. Never FAIL.
 func permissionDeniedCheck(path string, st *state.SourceState) Check {
 	remediation := "optional: on macOS, grant this terminal Full Disk Access in System Settings > Privacy & Security; inside a sandbox, run doctor outside it"
 	if st != nil && !st.LastPush.IsZero() {
