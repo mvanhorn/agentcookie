@@ -374,7 +374,8 @@ func buildReport(d doctorDeps) DoctorReport {
 	// differs from the binary running doctor. This catches the common
 	// install-time mistake where a LaunchAgent plist points at ~/bin/agentcookie
 	// while the user runs doctor from ~/go/bin/agentcookie, causing confusion.
-	checks = append(checks, deferDaemonBinaryPath(checkDaemonBinaryPath(srcCfg, sinkCfg), binNamedDaemons, daemonPathMismatches(srcCfg, sinkCfg)))
+	daemonCheck, mismatchedDaemons := checkDaemonBinaryPath(srcCfg, sinkCfg)
+	checks = append(checks, deferDaemonBinaryPath(daemonCheck, binNamedDaemons, mismatchedDaemons))
 
 	// 13b. Login Items. Whether the LaunchAgents show as "agentcookie" in
 	// System Settings, and whether a wrapped job can still start. WARN at
@@ -515,7 +516,7 @@ func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pa
 	return c
 }
 
-// binaryInstallEval is the core of binaryInstallCheckWith; the bool reports
+// binaryInstallEval is the core of binaryInstallCheckWith; the map reports
 // the set of daemon binaries a WARN named (nil when it did not warn).
 func binaryInstallEval(candidates []string, daemons map[string][]string, pathDirs []string, self string) (Check, map[string]bool) {
 	type binInfo struct {
@@ -657,20 +658,26 @@ func agentcookiesOnPath(pathDirs []string) []string {
 // the binary running this doctor invocation. This catches install-time mistakes
 // where a LaunchAgent plist points at ~/bin/agentcookie while the operator
 // invokes doctor from ~/go/bin/agentcookie.
-func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig) Check {
+// It also returns the symlink-resolved binary paths of the daemons it flags.
+func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig) (Check, []string) {
 	self, err := os.Executable()
 	if err != nil {
 		return Check{
 			Name:     "Daemon binary path",
 			Severity: SeveritySkipped,
 			Detail:   "could not determine this binary's path",
-		}
+		}, nil
 	}
 	self, _ = filepath.EvalSymlinks(self)
 
-	var mismatches []string
+	var mismatches, resolved []string
 	for _, m := range daemonMismatches(srcCfg, sinkCfg, self) {
 		mismatches = append(mismatches, m.role+" daemon: "+m.path)
+		p := m.path
+		if rp, err := filepath.EvalSymlinks(p); err == nil {
+			p = rp
+		}
+		resolved = append(resolved, p)
 	}
 
 	if len(mismatches) == 0 {
@@ -678,7 +685,7 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 			Name:     "Daemon binary path",
 			Severity: SeverityOK,
 			Detail:   fmt.Sprintf("daemon binary matches this invocation (%s)", self),
-		}
+		}, nil
 	}
 
 	return Check{
@@ -686,7 +693,7 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 		Severity:    SeverityWarn,
 		Detail:      fmt.Sprintf("this doctor runs from %s but daemon(s) configured to use: %s", self, strings.Join(mismatches, ", ")),
 		Remediation: "re-run `agentcookie wizard install` from the binary you want the daemon to use, or reinstall to a single location",
-	}
+	}, resolved
 }
 
 type daemonMismatch struct{ role, path string }
@@ -706,25 +713,6 @@ func daemonMismatches(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig, s
 		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSink}); p != "" && p != self {
 			out = append(out, daemonMismatch{"sink", p})
 		}
-	}
-	return out
-}
-
-// daemonPathMismatches returns the symlink-resolved binary paths of the
-// daemons the Daemon binary path check flags.
-func daemonPathMismatches(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig) []string {
-	self, err := os.Executable()
-	if err != nil {
-		return nil
-	}
-	self, _ = filepath.EvalSymlinks(self)
-	var out []string
-	for _, m := range daemonMismatches(srcCfg, sinkCfg, self) {
-		p := m.path
-		if rp, err := filepath.EvalSymlinks(p); err == nil {
-			p = rp
-		}
-		out = append(out, p)
 	}
 	return out
 }

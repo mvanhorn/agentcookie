@@ -1121,7 +1121,7 @@ func TestCheckLiveCDPEndpoint(t *testing.T) {
 // TestCheckDaemonBinaryPath covers the daemon binary path mismatch check.
 func TestCheckDaemonBinaryPath(t *testing.T) {
 	t.Run("no configs is OK", func(t *testing.T) {
-		c := checkDaemonBinaryPath(nil, nil)
+		c, _ := checkDaemonBinaryPath(nil, nil)
 		if c.Severity != SeverityOK {
 			t.Fatalf("got %q, want OK", c.Severity)
 		}
@@ -1131,7 +1131,7 @@ func TestCheckDaemonBinaryPath(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		srcCfg := &config.SourceConfig{}
 		sinkCfg := &config.SinkConfig{}
-		c := checkDaemonBinaryPath(srcCfg, sinkCfg)
+		c, _ := checkDaemonBinaryPath(srcCfg, sinkCfg)
 		// On Linux, this will be OK because we skip LaunchAgent checks.
 		// On macOS without plist files, it's also OK because extractLaunchAgentBinaryPath
 		// returns empty string when the file doesn't exist.
