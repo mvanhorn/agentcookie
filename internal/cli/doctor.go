@@ -670,14 +670,12 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 	}
 	self, _ = filepath.EvalSymlinks(self)
 
+	// m.path is already symlink-resolved by extractLaunchAgentBinaryPath, the
+	// same key Binary install uses for daemon copies.
 	var mismatches, resolved []string
 	for _, m := range daemonMismatches(srcCfg, sinkCfg, self) {
 		mismatches = append(mismatches, m.role+" daemon: "+m.path)
-		p := m.path
-		if rp, err := filepath.EvalSymlinks(p); err == nil {
-			p = rp
-		}
-		resolved = append(resolved, p)
+		resolved = append(resolved, m.path)
 	}
 
 	if len(mismatches) == 0 {

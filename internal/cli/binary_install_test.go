@@ -226,3 +226,27 @@ func TestBinaryInstallEval_NamedDaemon(t *testing.T) {
 		t.Errorf("no daemons: should name none, got %v", named)
 	}
 }
+
+// TestDeferDaemonBinaryPath_UsesBinaryInstallNames feeds the set Binary
+// install really names into the deferral, keyed the way production keys it
+// (symlink-resolved daemon paths). A sink daemon whose binary is gone is a
+// separate problem Binary install cannot name, so its WARN must stay.
+func TestDeferDaemonBinaryPath_UsesBinaryInstallNames(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "fresh-build-ccccc")
+	stale := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "stale-build-aaaa")
+	goneSink := filepath.Join(dir, "gone", "agentcookie")
+	daemons := map[string][]string{src: {"source"}, goneSink: {"sink"}}
+	_, named := binaryInstallEval([]string{stale, src, goneSink}, daemons, nil, stale)
+
+	warn := Check{Name: "Daemon binary path", Severity: SeverityWarn, Detail: "d"}
+	if got := deferDaemonBinaryPath(warn, named, []string{src}); got.Severity != SeverityInfo {
+		t.Errorf("source daemon named by Binary install should defer: %+v", got)
+	}
+	if got := deferDaemonBinaryPath(warn, named, []string{src, goneSink}); got != warn {
+		t.Errorf("missing sink binary must keep the WARN: %+v", got)
+	}
+}
