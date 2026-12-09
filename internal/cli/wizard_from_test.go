@@ -106,7 +106,7 @@ func TestResolveSinkFrom(t *testing.T) {
 
 	// Ambiguous: lists both nodes and points at the explicit form.
 	_, _, err = resolveSinkFrom(context.Background(), "jamess-mac-mini")
-	if !errors.Is(err, tsclient.ErrAmbiguousPeer) || !strings.Contains(err.Error(), "--pair-url") {
+	if !errors.Is(err, tsclient.ErrAmbiguousNode) || !strings.Contains(err.Error(), "--pair-url") {
 		t.Errorf("ambiguous --from: %v", err)
 	}
 	// Unknown name: fails closed, no system DNS fallback.

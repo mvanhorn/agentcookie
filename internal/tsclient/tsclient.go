@@ -176,6 +176,10 @@ var ErrPeerNoIPv4 = errors.New("tsclient: peer has no IPv4 address")
 // the leftover node from the Tailscale admin console.
 var ErrAmbiguousPeer = errors.New("tsclient: multiple online peers match hostname")
 
+// ErrAmbiguousNode is returned by ResolvePeerNode when several tailnet nodes
+// match a name, whether or not they are online.
+var ErrAmbiguousNode = errors.New("tsclient: multiple tailnet nodes match name")
+
 // matchPeers returns every peer whose HostName, MagicDNS short name or full
 // DNSName equals name (case-insensitive, trailing dot ignored).
 func (s *Status) matchPeers(name string) []*PeerStatus {
@@ -196,7 +200,7 @@ func (s *Status) matchPeers(name string) []*PeerStatus {
 
 // ResolvePeerNode resolves name to exactly one tailnet node, using the same
 // matching as ResolvePeerIP. Zero or several matches return ErrPeerNotFound or
-// ErrAmbiguousPeer, the latter listing each candidate's MagicDNS name and OS
+// ErrAmbiguousNode, the latter listing each candidate's MagicDNS name and OS
 // so the caller can ask for the exact full name. Unlike ResolvePeerIP it does
 // not prefer the online match: HostName is set by the node itself, so a node
 // that renames itself must not win just because the real one looks offline.
@@ -215,7 +219,7 @@ func (s *Status) ResolvePeerNode(name string) (*PeerStatus, error) {
 			cands = append(cands, fmt.Sprintf("%s (%s)", strings.TrimSuffix(p.DNSName, "."), p.OS))
 		}
 		sort.Strings(cands)
-		return nil, fmt.Errorf("%w: %q matches %d nodes: %s; use the exact full MagicDNS name", ErrAmbiguousPeer, name, len(matches), strings.Join(cands, ", "))
+		return nil, fmt.Errorf("%w: %q matches %d nodes: %s; use the exact full MagicDNS name", ErrAmbiguousNode, name, len(matches), strings.Join(cands, ", "))
 	}
 	return matches[0], nil
 }

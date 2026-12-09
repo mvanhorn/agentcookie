@@ -443,10 +443,10 @@ func TestResolvePeerNode(t *testing.T) {
 
 	// AE3: two online nodes share HostName; the error lists both with OS.
 	_, err = st.ResolvePeerNode("jamess-mac-mini")
-	if !errors.Is(err, ErrAmbiguousPeer) {
-		t.Fatalf("want ErrAmbiguousPeer, got %v", err)
+	if !errors.Is(err, ErrAmbiguousNode) {
+		t.Fatalf("want ErrAmbiguousNode, got %v", err)
 	}
-	for _, want := range []string{"jamess-mac-mini.tail1.ts.net", "jamess-mac-mini-1.tail1.ts.net", "macOS", "linux"} {
+	for _, want := range []string{"multiple tailnet nodes match", "use the exact full MagicDNS name", "jamess-mac-mini.tail1.ts.net", "jamess-mac-mini-1.tail1.ts.net", "macOS", "linux"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("ambiguity error missing %q: %v", want, err)
 		}
@@ -455,8 +455,12 @@ func TestResolvePeerNode(t *testing.T) {
 	// An offline duplicate still makes the name ambiguous: HostName is
 	// self-reported, so the online match must not win by default.
 	st.Peer["a"].Online = false
-	if _, err = st.ResolvePeerNode("jamess-mac-mini"); !errors.Is(err, ErrAmbiguousPeer) {
-		t.Fatalf("offline duplicate: want ErrAmbiguousPeer, got %v", err)
+	_, err = st.ResolvePeerNode("jamess-mac-mini")
+	if !errors.Is(err, ErrAmbiguousNode) {
+		t.Fatalf("offline duplicate: want ErrAmbiguousNode, got %v", err)
+	}
+	if strings.Contains(err.Error(), "online") || errors.Is(err, ErrAmbiguousPeer) {
+		t.Errorf("node ambiguity must not claim the matches are online: %v", err)
 	}
 
 	if _, err = st.ResolvePeerNode("nope"); !errors.Is(err, ErrPeerNotFound) {
