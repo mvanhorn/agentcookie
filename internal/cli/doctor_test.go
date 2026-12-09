@@ -3,10 +3,13 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -672,7 +675,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 	decryptOK := func(string, []byte) error { return nil }
 
 	t.Run("sink-only skipped", func(t *testing.T) {
-		c := checkSourceAdapter(nil, exists, password, decryptOK)
+		c := checkSourceAdapter(nil, exists, password, decryptOK, nil)
 		if c.Severity != SeveritySkipped {
 			t.Fatalf("got %q, want SKIPPED", c.Severity)
 		}
@@ -683,7 +686,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 			Chrome:  config.ChromeRef{DBPath: "/tmp/Cookies"},
 			Browser: config.BrowserRef{Name: "atlas"},
 		}
-		c := checkSourceAdapter(cfg, exists, password, decryptOK)
+		c := checkSourceAdapter(cfg, exists, password, decryptOK, nil)
 		if c.Severity != SeverityOK {
 			t.Fatalf("got %q (%q), want OK", c.Severity, c.Detail)
 		}
@@ -694,7 +697,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 
 	t.Run("missing cookies path fails loud", func(t *testing.T) {
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/missing"}}
-		c := checkSourceAdapter(cfg, func(string) error { return os.ErrNotExist }, password, decryptOK)
+		c := checkSourceAdapter(cfg, func(string) error { return os.ErrNotExist }, password, decryptOK, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -707,7 +710,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/Cookies"}}
 		c := checkSourceAdapter(cfg, exists, func(chrome.Browser) (string, error) {
 			return "", errors.New("not allowed")
-		}, decryptOK)
+		}, decryptOK, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -723,7 +726,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 		}
 		c := checkSourceAdapter(cfg, exists, password, func(string, []byte) error {
 			return errors.New("bad prefix")
-		})
+		}, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -736,7 +739,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/Cookies"}}
 		c := checkSourceAdapter(cfg, exists, password, func(string, []byte) error {
 			return errSourceAdapterNoEncryptedCookies
-		})
+		}, nil)
 		if c.Severity != SeverityWarn {
 			t.Fatalf("got %q (%q), want WARN", c.Severity, c.Detail)
 		}
@@ -750,7 +753,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 			Chrome:  config.ChromeRef{DBPath: "/tmp/Cookies"},
 			Browser: config.BrowserRef{Name: "vivaldi"},
 		}
-		c := checkSourceAdapter(cfg, exists, password, decryptOK)
+		c := checkSourceAdapter(cfg, exists, password, decryptOK, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -1178,7 +1181,7 @@ func TestCheckSourceAdapterGecko(t *testing.T) {
 			{".example.org", "b", "2", futureMS()},
 		})
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: path}, Browser: config.BrowserRef{Name: "zen"}}
-		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt)
+		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt, nil)
 		if c.Severity != SeverityOK {
 			t.Fatalf("got %q (%q), want OK", c.Severity, c.Detail)
 		}
@@ -1190,12 +1193,102 @@ func TestCheckSourceAdapterGecko(t *testing.T) {
 	t.Run("missing cookies.sqlite names the path", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "Profiles", "x.default", "cookies.sqlite")
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: path}, Browser: config.BrowserRef{Name: "firefox"}}
-		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt)
+		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
 		if !strings.Contains(c.Detail, path) {
 			t.Errorf("detail should name %s: %q", path, c.Detail)
+		}
+	})
+}
+
+// TestCheckSourceAdapter_PermissionDenied covers R10 / AE5: on macOS, a TCC
+// denial reading the browser profile is the terminal's limit, not a FAIL.
+func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
+	password := func(chrome.Browser) (string, error) { return "safe-storage-password", nil }
+	decryptOK := func(string, []byte) error { return nil }
+	eperm := func(string) error {
+		return &os.PathError{Op: "stat", Path: "/tmp/Cookies", Err: syscall.EPERM}
+	}
+	cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/Cookies"}}
+	fresh := &state.SourceState{LastPush: time.Now().Add(-2 * time.Minute)}
+
+	setMac := func(t *testing.T, mac bool) {
+		old := doctorOnMacOS
+		doctorOnMacOS = func() bool { return mac }
+		t.Cleanup(func() { doctorOnMacOS = old })
+	}
+
+	t.Run("EPERM with a fresh push is INFO", func(t *testing.T) {
+		setMac(t, true)
+		c := checkSourceAdapter(cfg, eperm, password, decryptOK, fresh)
+		if c.Severity != SeverityInfo {
+			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
+		}
+		if !strings.Contains(c.Detail, "terminal") || !strings.Contains(c.Detail, "pushed 2m0s ago") {
+			t.Errorf("detail should blame the terminal and cite the push: %q", c.Detail)
+		}
+		if !strings.Contains(c.Remediation, "Full Disk Access") || !strings.Contains(c.Remediation, "optional") {
+			t.Errorf("remediation should name optional Full Disk Access: %q", c.Remediation)
+		}
+	})
+
+	t.Run("EPERM with no state is WARN", func(t *testing.T) {
+		setMac(t, true)
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, nil); c.Severity != SeverityWarn {
+			t.Fatalf("got %q, want WARN", c.Severity)
+		}
+	})
+
+	t.Run("EPERM with a stale push is WARN", func(t *testing.T) {
+		setMac(t, true)
+		stale := &state.SourceState{LastPush: time.Now().Add(-48 * time.Hour)}
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, stale); c.Severity != SeverityWarn {
+			t.Fatalf("got %q, want WARN", c.Severity)
+		}
+	})
+
+	t.Run("EPERM while the daemon is failing is WARN", func(t *testing.T) {
+		setMac(t, true)
+		failing := &state.SourceState{LastPush: time.Now().Add(-time.Minute), TotalFailures: 3}
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, failing); c.Severity != SeverityWarn {
+			t.Fatalf("got %q, want WARN", c.Severity)
+		}
+	})
+
+	t.Run("ENOENT keeps FAIL", func(t *testing.T) {
+		setMac(t, true)
+		c := checkSourceAdapter(cfg, func(string) error { return os.ErrNotExist }, password, decryptOK, fresh)
+		if c.Severity != SeverityFail {
+			t.Fatalf("got %q, want FAIL", c.Severity)
+		}
+	})
+
+	t.Run("EPERM during decrypt smoke is not FAIL", func(t *testing.T) {
+		setMac(t, true)
+		denied := func(string, []byte) error { return fmt.Errorf("open cookies: %w", fs.ErrPermission) }
+		c := checkSourceAdapter(cfg, func(string) error { return nil }, password, denied, fresh)
+		if c.Severity != SeverityInfo {
+			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
+		}
+	})
+
+	t.Run("Linux is unchanged", func(t *testing.T) {
+		setMac(t, false)
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, fresh); c.Severity != SeverityFail {
+			t.Fatalf("got %q, want FAIL", c.Severity)
+		}
+	})
+
+	t.Run("gecko EPERM is INFO", func(t *testing.T) {
+		setMac(t, true)
+		gcfg := &config.SourceConfig{
+			Chrome:  config.ChromeRef{DBPath: "/tmp/cookies.sqlite"},
+			Browser: config.BrowserRef{Name: "firefox"},
+		}
+		if c := checkSourceAdapter(gcfg, eperm, password, decryptOK, fresh); c.Severity != SeverityInfo {
+			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
 		}
 	})
 }

@@ -3,7 +3,11 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/mvanhorn/agentcookie/internal/launchd"
+	"github.com/mvanhorn/agentcookie/internal/macapp"
 )
 
 func writeBin(t *testing.T, path string, content string) string {
@@ -52,5 +56,77 @@ func TestBinaryInstall_IdenticalOK(t *testing.T) {
 	// and that the function does not panic on duplicates.
 	if c.Severity != SeverityWarn && c.Severity != SeverityOK {
 		t.Errorf("unexpected severity %s", c.Severity)
+	}
+}
+
+func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
+	dir := t.TempDir()
+	stale := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "stale-build-aaaa")
+	other := writeBin(t, filepath.Join(dir, ".local", "bin", "agentcookie"), "older-build-b")
+	daemon := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "fresh-build-ccccc")
+	daemons := map[string][]string{daemon: {"source"}}
+
+	t.Run("daemon dir on PATH gets rm for each stale copy", func(t *testing.T) {
+		c := binaryInstallCheckWith([]string{stale, other, daemon}, daemons, []string{filepath.Dir(daemon)})
+		if c.Severity != SeverityWarn {
+			t.Fatalf("got %s: %s", c.Severity, c.Detail)
+		}
+		if !strings.Contains(c.Detail, daemon+" (runs the source daemon)") {
+			t.Errorf("detail should mark the daemon's copy: %q", c.Detail)
+		}
+		want := "rm " + other + " " + stale
+		if !strings.Contains(c.Remediation, want) {
+			t.Errorf("remediation should contain %q: %q", want, c.Remediation)
+		}
+		if strings.Contains(c.Remediation, "export PATH") || strings.Contains(c.Remediation, "rm "+daemon) {
+			t.Errorf("remediation must not touch the daemon's copy or PATH: %q", c.Remediation)
+		}
+	})
+
+	t.Run("daemon dir missing from PATH adds a PATH hint", func(t *testing.T) {
+		c := binaryInstallCheckWith([]string{stale, daemon}, daemons, []string{"/usr/bin"})
+		if !strings.Contains(c.Remediation, `export PATH="`+filepath.Dir(daemon)+`:$PATH"`) {
+			t.Errorf("remediation should add the daemon dir to PATH: %q", c.Remediation)
+		}
+		if !strings.Contains(c.Remediation, "rm "+stale) {
+			t.Errorf("remediation should still remove the stale copy: %q", c.Remediation)
+		}
+	})
+
+	t.Run("no daemon known keeps the generic remediation", func(t *testing.T) {
+		c := binaryInstallCheckWith([]string{stale, daemon}, nil, nil)
+		if c.Severity != SeverityWarn || strings.Contains(c.Remediation, "rm ") {
+			t.Errorf("got %s %q", c.Severity, c.Remediation)
+		}
+	})
+}
+
+func TestLaunchAgentBinaries_UsesProgramNotLauncher(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	bin := writeBin(t, filepath.Join(home, "bin", "agentcookie"), "daemon-build")
+	launcher := macapp.Launcher(home)
+	spec := launchd.Spec{Role: launchd.RoleSource, BinaryPath: bin, LogDir: filepath.Join(home, "logs"), Launcher: launcher}
+	data, err := spec.Render()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := spec.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := doctorOnMacOS
+	doctorOnMacOS = func() bool { return true }
+	t.Cleanup(func() { doctorOnMacOS = old })
+	got := launchAgentBinaries()
+	rb, _ := filepath.EvalSymlinks(bin)
+	if roles := got[rb]; len(roles) != 1 || roles[0] != "source" {
+		t.Fatalf("want %s -> [source], got %v", rb, got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -241,7 +242,7 @@ func buildReport(d doctorDeps) DoctorReport {
 		checks = append(checks, checkSourceStateFrom(st, err))
 		checks = append(checks, checkDBSCFrom(st))
 		checks = append(checks, checkSecretsBusFrom(st))
-		checks = append(checks, checkSourceAdapter(srcCfg, d.SourceAdapterCookiesExists, d.SourceAdapterPassword, d.SourceAdapterDecrypt))
+		checks = append(checks, checkSourceAdapter(srcCfg, d.SourceAdapterCookiesExists, d.SourceAdapterPassword, d.SourceAdapterDecrypt, st))
 	} else {
 		checks = append(checks, Check{
 			Name:     "Source state",
@@ -462,6 +463,7 @@ func checkBinaryInstall() Check {
 	candidates := []string{
 		filepath.Join(home, "go", "bin", "agentcookie"),
 		filepath.Join(home, "bin", "agentcookie"),
+		filepath.Join(home, ".local", "bin", "agentcookie"),
 		"/usr/local/bin/agentcookie",
 		"/opt/homebrew/bin/agentcookie",
 	}
@@ -471,12 +473,40 @@ func checkBinaryInstall() Check {
 	if self, err := os.Executable(); err == nil {
 		candidates = append(candidates, self)
 	}
-	return binaryInstallCheckFrom(candidates)
+	daemons := launchAgentBinaries()
+	for p := range daemons {
+		candidates = append(candidates, p)
+	}
+	return binaryInstallCheckWith(candidates, daemons, filepath.SplitList(os.Getenv("PATH")))
+}
+
+// launchAgentBinaries maps the agentcookie binary each installed LaunchAgent
+// runs (resolved through symlinks) to the roles that run it. It reads the
+// real program from the plist, not the agentcookie.app launcher in front of
+// it. Empty on Linux, which has no LaunchAgents.
+func launchAgentBinaries() map[string][]string {
+	out := map[string][]string{}
+	if !doctorOnMacOS() {
+		return out
+	}
+	for _, role := range []launchd.Role{launchd.RoleSource, launchd.RoleSink, launchd.RoleCmuxSync, launchd.RoleProfileKeepalive} {
+		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: role}); p != "" {
+			out[p] = append(out[p], string(role))
+		}
+	}
+	return out
 }
 
 // binaryInstallCheckFrom is the testable core of checkBinaryInstall over an
 // explicit candidate list (so tests don't depend on the host's real PATH).
 func binaryInstallCheckFrom(candidates []string) Check {
+	return binaryInstallCheckWith(candidates, nil, nil)
+}
+
+// binaryInstallCheckWith also takes the binaries LaunchAgents run (path to
+// roles) and the PATH directories. With them the WARN marks the daemon's copy
+// and gives the exact fix; without them the remediation stays generic.
+func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pathDirs []string) Check {
 	type binInfo struct {
 		path string
 		size int64
@@ -515,18 +545,51 @@ func binaryInstallCheckFrom(candidates []string) Check {
 		}
 	}
 	paths := make([]string, 0, len(infos))
+	var stale []string
 	for _, in := range infos {
-		paths = append(paths, in.path)
+		label := in.path
+		if roles := daemons[in.path]; len(roles) > 0 {
+			label += " (runs the " + strings.Join(roles, ", ") + " daemon)"
+		} else {
+			stale = append(stale, in.path)
+		}
+		paths = append(paths, label)
 	}
 	if !differ {
 		return Check{Name: "Binary install", Severity: SeverityOK, Detail: fmt.Sprintf("%d identical agentcookie binaries (%s)", len(infos), strings.Join(paths, ", "))}
+	}
+	remediation := "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon"
+	if len(stale) > 0 && len(stale) < len(infos) {
+		remediation = "remove the stale copy: rm " + strings.Join(stale, " ")
+		if dir, ok := daemonDirOffPath(daemons, pathDirs); ok {
+			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
+		}
 	}
 	return Check{
 		Name:        "Binary install",
 		Severity:    SeverityWarn,
 		Detail:      fmt.Sprintf("%d agentcookie binaries differ; the one on PATH may not be the one your daemon runs: %s", len(infos), strings.Join(paths, ", ")),
-		Remediation: "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon",
+		Remediation: remediation,
 	}
+}
+
+// daemonDirOffPath returns the first daemon binary directory that is not in
+// pathDirs. A nil pathDirs (PATH unknown) reports nothing.
+func daemonDirOffPath(daemons map[string][]string, pathDirs []string) (string, bool) {
+	if pathDirs == nil {
+		return "", false
+	}
+	dirs := make([]string, 0, len(daemons))
+	for p := range daemons {
+		dirs = append(dirs, filepath.Dir(p))
+	}
+	sort.Strings(dirs)
+	for _, d := range dirs {
+		if !slices.Contains(pathDirs, d) {
+			return d, true
+		}
+	}
+	return "", false
 }
 
 // checkDaemonBinaryPath warns if the daemon's configured binary differs from
@@ -786,6 +849,7 @@ func checkSourceAdapter(
 	cookiesExists func(path string) error,
 	passwordFor func(chrome.Browser) (string, error),
 	decryptSmoke func(path string, key []byte) error,
+	srcState *state.SourceState,
 ) Check {
 	if srcCfg == nil {
 		return Check{
@@ -808,7 +872,7 @@ func checkSourceAdapter(
 	}
 
 	if gecko.IsBrowser(srcCfg.Browser.Name) {
-		return checkGeckoSourceAdapter(srcCfg, cookiesExists)
+		return checkGeckoSourceAdapter(srcCfg, cookiesExists, srcState)
 	}
 	b, err := chrome.LookupBrowser(srcCfg.Browser.Name)
 	if err != nil {
@@ -820,6 +884,9 @@ func checkSourceAdapter(
 		}
 	}
 	if err := cookiesExists(srcCfg.Chrome.DBPath); err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck("Source adapter", srcCfg.Chrome.DBPath, srcState)
+		}
 		return Check{
 			Name:        "Source adapter",
 			Severity:    SeverityFail,
@@ -846,6 +913,9 @@ func checkSourceAdapter(
 		}
 	}
 	if err := decryptSmoke(srcCfg.Chrome.DBPath, key); err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck("Source adapter", srcCfg.Chrome.DBPath, srcState)
+		}
 		if errors.Is(err, errSourceAdapterNoEncryptedCookies) {
 			return Check{
 				Name:        "Source adapter",
@@ -868,10 +938,13 @@ func checkSourceAdapter(
 	}
 }
 
-func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(path string) error) Check {
+func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(path string) error, srcState *state.SourceState) Check {
 	name := strings.ToLower(strings.TrimSpace(srcCfg.Browser.Name))
 	path := srcCfg.Chrome.DBPath
 	if err := cookiesExists(path); err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck("Source adapter", path, srcState)
+		}
 		return Check{
 			Name:        "Source adapter",
 			Severity:    SeverityFail,
@@ -881,6 +954,9 @@ func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(pat
 	}
 	cookies, err := gecko.ReadCookies(path, time.Now())
 	if err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck("Source adapter", path, srcState)
+		}
 		return Check{
 			Name:        "Source adapter",
 			Severity:    SeverityFail,
@@ -892,6 +968,41 @@ func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(pat
 		Name:     "Source adapter",
 		Severity: SeverityOK,
 		Detail:   fmt.Sprintf("adapter: %s - profile: %s, read %d cookies (no Keychain needed)", name, filepath.Dir(path), len(cookies)),
+	}
+}
+
+// doctorOnMacOS reports whether macOS privacy (TCC) rules apply. A seam so
+// tests can exercise both platforms.
+var doctorOnMacOS = func() bool { return !config.IsLinux() }
+
+// isTCCDenial reports whether err is a permission denial that macOS raises
+// when the terminal running doctor lacks access to a browser profile folder.
+func isTCCDenial(err error) bool {
+	return doctorOnMacOS() && errors.Is(err, fs.ErrPermission)
+}
+
+// permissionDeniedCheck reports a macOS privacy denial on path. The daemon
+// runs as a signed app with its own grant, so a terminal that is denied is
+// INFO while the daemon's state shows a recent push with no failures, and
+// WARN when the daemon has not pushed lately or is failing too. Never FAIL.
+func permissionDeniedCheck(name, path string, st *state.SourceState) Check {
+	remediation := "optional: grant this terminal Full Disk Access in System Settings > Privacy & Security to let doctor read it"
+	if st != nil && !st.LastPush.IsZero() {
+		age := time.Since(st.LastPush).Round(time.Second)
+		if age <= 24*time.Hour && st.TotalFailures == 0 && failingSinkLabels(st) == "" {
+			return Check{
+				Name:        name,
+				Severity:    SeverityInfo,
+				Detail:      fmt.Sprintf("macOS blocks this terminal (not agentcookie) from reading %s; the daemon pushed %s ago", path, age),
+				Remediation: remediation,
+			}
+		}
+	}
+	return Check{
+		Name:        name,
+		Severity:    SeverityWarn,
+		Detail:      fmt.Sprintf("macOS blocks this terminal from reading %s, and the daemon has no recent successful push to show it works", path),
+		Remediation: remediation + "; and check `agentcookie status` for the daemon's own error",
 	}
 }
 

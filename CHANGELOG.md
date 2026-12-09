@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Doctor no longer reports FAIL when macOS blocks your terminal, and names the stale agentcookie binary
+
+- When macOS privacy rules stop the terminal running `agentcookie doctor` from reading the browser's cookie folder ("operation not permitted"), the Source adapter line is now INFO if the daemon pushed within the last 24 hours with no failures, and WARN otherwise. It used to be FAIL and made `doctor` exit 1, although the daemon, which has its own grant, was working. A file that is genuinely missing is still FAIL. The fix names Full Disk Access for the terminal as optional.
+- The Binary install line now also checks `~/.local/bin/agentcookie` and the binary each LaunchAgent runs, marks the copy the daemon runs, and prints the `rm` command for the stale ones. When the daemon's folder is not on `PATH` it adds the `export PATH=...` line too. Nothing is stored or sent differently.
+
 ### Ardia browser support and cross-browser `profile-sync`
 
 - Ardia (`com.ardia.browser`, Chromium 158) is now a supported Chromium-family source browser on macOS using `Ardia Safe Storage`. Set `browser.name: ardia` in `source.yaml`, or pass `--browser ardia` to `cookies`, `export`, `agent-sync`, or `cmux-sync`. Discovery scans `~/Library/Application Support/com.ardia.browser/Chromium` and labels it `ardia` (checked before generic `chromium`) so key lookup uses `Ardia Safe Storage`.
