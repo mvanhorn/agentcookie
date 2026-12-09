@@ -460,6 +460,14 @@ func checkSecretCoverage() Check {
 // for status/doctor may not be the one the daemon runs, producing misleading
 // output. WARN, never FAIL.
 func checkBinaryInstall() Check {
+	c, _ := binaryInstallReport()
+	return c
+}
+
+// binaryInstallReport is checkBinaryInstall plus whether its WARN named a
+// daemon copy, so the Daemon binary path check can avoid a second warning for
+// the same cause.
+func binaryInstallReport() (Check, bool) {
 	home, _ := os.UserHomeDir()
 	candidates := []string{
 		filepath.Join(home, "go", "bin", "agentcookie"),
@@ -471,14 +479,12 @@ func checkBinaryInstall() Check {
 	if p, err := exec.LookPath("agentcookie"); err == nil {
 		candidates = append(candidates, p)
 	}
-	if self, err := os.Executable(); err == nil {
-		candidates = append(candidates, self)
-	}
+	self, _ := os.Executable()
 	daemons := launchAgentBinaries()
 	for p := range daemons {
 		candidates = append(candidates, p)
 	}
-	return binaryInstallCheckWith(candidates, daemons, filepath.SplitList(os.Getenv("PATH")))
+	return binaryInstallEval(candidates, daemons, filepath.SplitList(os.Getenv("PATH")), self)
 }
 
 // launchAgentBinaries maps the agentcookie binary each installed LaunchAgent
@@ -501,36 +507,60 @@ func launchAgentBinaries() map[string][]string {
 // binaryInstallCheckFrom is the testable core of checkBinaryInstall over an
 // explicit candidate list (so tests don't depend on the host's real PATH).
 func binaryInstallCheckFrom(candidates []string) Check {
-	return binaryInstallCheckWith(candidates, nil, nil)
+	return binaryInstallCheckWith(candidates, nil, nil, "")
 }
 
 // binaryInstallCheckWith also takes the binaries LaunchAgents run (path to
-// roles) and the PATH directories. With them the WARN marks the daemon's copy
-// and gives the exact fix; without them the remediation stays generic.
-func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pathDirs []string) Check {
+// roles), the PATH directories and the path of the running doctor. With them
+// the WARN marks the daemon's copy and gives the exact fix; without them the
+// remediation stays generic. A doctor binary that is not an installed copy is
+// compared but never listed as stale.
+func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pathDirs []string, self string) Check {
+	c, _ := binaryInstallEval(candidates, daemons, pathDirs, self)
+	return c
+}
+
+// binaryInstallEval is the core of binaryInstallCheckWith; the bool reports
+// that a WARN named at least one daemon copy.
+func binaryInstallEval(candidates []string, daemons map[string][]string, pathDirs []string, self string) (Check, bool) {
 	type binInfo struct {
 		path string
 		size int64
 		mod  time.Time
 	}
 	seen := map[string]binInfo{}
-	for _, c := range candidates {
+	add := func(c string) string {
 		rp, err := filepath.EvalSymlinks(c)
 		if err != nil {
-			continue
+			return ""
 		}
 		if _, ok := seen[rp]; ok {
-			continue
+			return rp
 		}
 		fi, err := os.Stat(rp)
 		if err != nil || fi.IsDir() {
-			continue
+			return ""
 		}
 		seen[rp] = binInfo{path: rp, size: fi.Size(), mod: fi.ModTime()}
+		return rp
+	}
+	for _, c := range candidates {
+		add(c)
+	}
+	// The doctor's own binary joins the comparison but is "not installed" when
+	// it is neither a candidate nor a daemon binary (e.g. a scratch build).
+	selfNotInstalled := ""
+	if self != "" {
+		if rp, err := filepath.EvalSymlinks(self); err == nil {
+			_, installed := seen[rp]
+			if _, isDaemon := daemons[rp]; !installed && !isDaemon && add(rp) != "" {
+				selfNotInstalled = rp
+			}
+		}
 	}
 
 	if len(seen) <= 1 {
-		return Check{Name: "Binary install", Severity: SeverityOK, Detail: "single agentcookie binary on this machine"}
+		return Check{Name: "Binary install", Severity: SeverityOK, Detail: "single agentcookie binary on this machine"}, false
 	}
 
 	infos := make([]binInfo, 0, len(seen))
@@ -547,17 +577,29 @@ func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pa
 	}
 	paths := make([]string, 0, len(infos))
 	var stale []string
+	namedDaemon := false
 	for _, in := range infos {
 		label := in.path
 		if roles := daemons[in.path]; len(roles) > 0 {
 			label += " (runs the " + strings.Join(roles, ", ") + " daemon)"
+			namedDaemon = true
+		} else if in.path == selfNotInstalled {
+			label += " (this doctor's own binary (not installed))"
 		} else {
 			stale = append(stale, in.path)
 		}
 		paths = append(paths, label)
 	}
 	if !differ {
-		return Check{Name: "Binary install", Severity: SeverityOK, Detail: fmt.Sprintf("%d identical agentcookie binaries (%s)", len(infos), strings.Join(paths, ", "))}
+		return Check{Name: "Binary install", Severity: SeverityOK, Detail: fmt.Sprintf("%d identical agentcookie binaries (%s)", len(infos), strings.Join(paths, ", "))}, false
+	}
+	// The copy on PATH: the first PATH entry whose agentcookie resolves.
+	pathCopy := ""
+	for _, d := range pathDirs {
+		if rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie")); err == nil {
+			pathCopy = rp
+			break
+		}
 	}
 	remediation := "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon"
 	if len(stale) > 0 && len(stale) < len(infos) {
@@ -565,13 +607,25 @@ func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pa
 		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
 			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
 		}
+	} else if len(stale) == 0 && selfNotInstalled != "" {
+		installed := pathCopy
+		if len(daemons) > 0 {
+			installed = slices.Sorted(maps.Keys(daemons))[0]
+		}
+		if installed != "" {
+			remediation = fmt.Sprintf("this doctor is a build that is not installed; run the installed agentcookie (%s) for an accurate report, or reinstall from this build", installed)
+		}
+	}
+	detail := fmt.Sprintf("%d agentcookie binaries differ: %s", len(infos), strings.Join(paths, ", "))
+	if _, pathIsDaemon := daemons[pathCopy]; pathCopy != "" && len(daemons) > 0 && !pathIsDaemon {
+		detail = fmt.Sprintf("%d agentcookie binaries differ; the one on PATH may not be the one your daemon runs: %s", len(infos), strings.Join(paths, ", "))
 	}
 	return Check{
 		Name:        "Binary install",
 		Severity:    SeverityWarn,
-		Detail:      fmt.Sprintf("%d agentcookie binaries differ; the one on PATH may not be the one your daemon runs: %s", len(infos), strings.Join(paths, ", ")),
+		Detail:      detail,
 		Remediation: remediation,
-	}
+	}, namedDaemon
 }
 
 // daemonDirOffPath returns the directory of the first daemon binary that no
