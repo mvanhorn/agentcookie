@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### `source` no longer ships Google account session cookies
+
+Google sets one login session on several domains: google.com, youtube.com and each country domain such as google.co.uk. A blocklist entry for google.com does not cover the others, so the YouTube and country-domain copies of the session (`SID`, `__Secure-3PSID`, `__Secure-1PSIDTS` and the rest of that family) were still pushed to the sink. When the sink used one, Google saw a single session on two machines, revoked it, and signed the source Mac out of Gmail within minutes. `source` (watch, once, and CDP sources), `cmux-sync` and `profile-sync` now never ship these cookies from any of those domains, whatever the cookie policy or `--skip-dbsc-suspect` says. They show up in the skipped count in `agentcookie doctor`. Other cookies on those domains behave as before. google.com session cookies used to ship with a DBSC warning in the default mode; they are now skipped too. Sign the sink's Chrome into the account directly instead.
+
 ### Ardia browser support and cross-browser `profile-sync`
 
 - Ardia (`com.ardia.browser`, Chromium 158) is now a supported Chromium-family source browser on macOS using `Ardia Safe Storage`. Set `browser.name: ardia` in `source.yaml`, or pass `--browser ardia` to `cookies`, `export`, `agent-sync`, or `cmux-sync`. Discovery scans `~/Library/Application Support/com.ardia.browser/Chromium` and labels it `ardia` (checked before generic `chromium`) so key lookup uses `Ardia Safe Storage`.

@@ -473,7 +473,7 @@ Chrome's Device Bound Session Credentials (DBSC) tie a session to one machine's 
 
 As of August 2026, the one broad adopter is Google's own account and Workspace cookies. The vast majority of sites, and every Printing Press CLI agentcookie feeds, do not use DBSC and sync as before.
 
-For Google sessions: sign the sink's Chrome into the same Google account once. It establishes its own device-bound session locally, no cookie copy required.
+For Google sessions: sign the sink's Chrome into the same Google account once. It establishes its own device-bound session locally, no cookie copy required. agentcookie never ships Google account session cookies (`SID`, `__Secure-3PSID`, `__Secure-1PSIDTS` and the rest of that family) from google.com, youtube.com or any Google country domain, because Google revokes a session it sees on two machines and that signs the source out.
 
 The secrets bus (bearer tokens, API keys, OAuth refresh tokens) is untouched by DBSC and replicates normally.
 
