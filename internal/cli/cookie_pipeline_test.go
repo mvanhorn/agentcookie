@@ -158,7 +158,7 @@ func TestSourceCookieKeySkipsKeychainForGecko(t *testing.T) {
 	})
 }
 
-// Ben's blocklist (google.com and %.google.com) does not match the copies of
+// A blocklist for google.com and %.google.com does not match the copies of
 // the Google session on youtube.com, so filterCookies must still drop them.
 func TestFilterCookiesDropsYouTubeGoogleSessionUnderGoogleBlocklist(t *testing.T) {
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)

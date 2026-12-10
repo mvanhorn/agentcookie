@@ -78,10 +78,8 @@ func isGoogleLoginHost(host string) bool {
 	}
 	labels := strings.Split(host, ".")
 	for i, l := range labels {
-		if l == "google" {
-			if rest := len(labels) - i - 1; rest == 1 || rest == 2 {
-				return true
-			}
+		if rest := len(labels) - i - 1; l == "google" && (rest == 1 || rest == 2) {
+			return true
 		}
 	}
 	return false
