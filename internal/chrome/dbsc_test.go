@@ -13,6 +13,16 @@ func chromeMicros(t time.Time) int64 {
 	return t.UnixMicro() + chromeEpochOffsetMicros
 }
 
+// longLived builds a persistent cookie that expires in a year, so only the
+// host and name decide how the classifier treats it.
+func longLived(host, name string, secure int, now time.Time) Cookie {
+	return Cookie{
+		HostKey: host, Name: name, IsSecure: secure,
+		HasExpires: 1, IsPersistent: 1,
+		ExpiresUTC: chromeMicros(now.Add(8760 * time.Hour)),
+	}
+}
+
 func TestClassifyDBSC(t *testing.T) {
 	now := time.Date(2026, 5, 29, 12, 0, 0, 0, time.UTC)
 
@@ -34,9 +44,9 @@ func TestClassifyDBSC(t *testing.T) {
 			reasonIs: "",
 		},
 		{
-			name: "secure cookie on known Google host is suspect regardless of TTL",
+			name: "secure non-session cookie on known Google host is suspect regardless of TTL",
 			cookie: Cookie{
-				HostKey: ".google.com", Name: "SID", IsSecure: 1,
+				HostKey: ".google.com", Name: "NID", IsSecure: 1,
 				HasExpires: 1, IsPersistent: 1,
 				ExpiresUTC: chromeMicros(now.Add(720 * time.Hour)),
 			},
@@ -107,12 +117,96 @@ func TestClassifyDBSC(t *testing.T) {
 		{
 			name: "known-host match is suffix-based and case-insensitive",
 			cookie: Cookie{
-				HostKey: "ACCOUNTS.GOOGLE.COM", Name: "__Secure-1PSID", IsSecure: 1,
+				HostKey: "ACCOUNTS.GOOGLE.COM", Name: "NID", IsSecure: 1,
 				HasExpires: 1, IsPersistent: 1,
 				ExpiresUTC: chromeMicros(now.Add(720 * time.Hour)),
 			},
 			want:     DBSCShipWarn,
 			reasonIs: "DBSC",
+		},
+		{
+			name:     "google.com account session cookie is never shipped, even in warn mode",
+			cookie:   longLived(".google.com", "SID", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "youtube.com copy of the Google session is never shipped",
+			cookie:   longLived(".youtube.com", "__Secure-3PSID", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "youtube.com rotating session timestamp cookie is never shipped",
+			cookie:   longLived(".youtube.com", "__Secure-1PSIDTS", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "new variant of the __Secure-1PSID family on youtube.com is never shipped",
+			cookie:   longLived(".youtube.com", "__Secure-1PSIDRTS", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "Google country domain session cookie is never shipped",
+			cookie:   longLived(".google.co.uk", "SAPISID", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "Google subdomain session cookie is never shipped",
+			cookie:   longLived("accounts.google.de", "__Host-GAPS", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "non-secure Google session cookie is still never shipped",
+			cookie:   longLived(".youtube.com", "SID", 0, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "youtube.com preference cookie ships clean",
+			cookie:   longLived(".youtube.com", "PREF", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "youtube.com visitor cookie ships clean",
+			cookie:   longLived(".youtube.com", "VISITOR_INFO1_LIVE", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "SID on an unrelated host ships clean",
+			cookie:   longLived(".example.com", "SID", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "SID on a look-alike host ships clean",
+			cookie:   longLived(".notgoogle.com", "SID", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "SID on google as a non-registrable label ships clean",
+			cookie:   longLived("google.example.evil.com", "SID", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "SID on a non-Google google.<label>.com host ships clean",
+			cookie:   longLived("google.example.com", "SID", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "Google com.<cc> country domain session cookie is never shipped",
+			cookie:   longLived(".google.com.au", "SAPISID", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
 		},
 	}
 
@@ -141,16 +235,16 @@ func TestClassifyCookies(t *testing.T) {
 		{HostKey: ".example.com", Name: "auth", IsSecure: 1, HasExpires: 1, IsPersistent: 1, ExpiresUTC: chromeMicros(now.Add(7 * time.Minute))},
 	}
 
-	t.Run("warn mode ships everything and records two warnings", func(t *testing.T) {
+	t.Run("warn mode ships suspects with a warning but never a Google session cookie", func(t *testing.T) {
 		res := ClassifyCookies(cookies, now, false)
-		if len(res.Shipped) != 3 {
-			t.Fatalf("warn mode should ship all 3, shipped %d", len(res.Shipped))
+		if len(res.Shipped) != 2 {
+			t.Fatalf("warn mode should ship the 2 non-session cookies, shipped %d", len(res.Shipped))
 		}
-		if len(res.Warned) != 2 {
-			t.Fatalf("expected 2 warnings, got %d: %v", len(res.Warned), res.Warned)
+		if len(res.Warned) != 1 {
+			t.Fatalf("expected 1 warning, got %d: %v", len(res.Warned), res.Warned)
 		}
-		if len(res.Skipped) != 0 {
-			t.Fatalf("warn mode must never skip, skipped %d", len(res.Skipped))
+		if len(res.Skipped) != 1 {
+			t.Fatalf("the Google session cookie must be skipped in warn mode, skipped %d", len(res.Skipped))
 		}
 	})
 

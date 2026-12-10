@@ -21,7 +21,9 @@ import (
 //
 // The default posture is non-destructive: suspect cookies still ship, paired
 // with a warning, so a false positive never breaks a working non-DBSC site.
-// Hard-skip is opt-in (see source --skip-dbsc-suspect).
+// Hard-skip is opt-in (see source --skip-dbsc-suspect). The one exception is a
+// Google account session cookie, which is never shipped (see
+// isGoogleAccountSessionCookie).
 
 // chromeEpochOffsetMicros is the microsecond gap between Chrome's 1601-01-01
 // epoch (used by the cookies expires_utc column) and the Unix 1970-01-01
@@ -40,6 +42,63 @@ const dbscShortTTL = 15 * time.Minute
 // multi-device guidance (sign the sink's Chrome into the same account).
 var dbscKnownHosts = []string{
 	"google.com",
+}
+
+// googleAccountSessionCookies are the cookies that carry a Google login
+// session (the SID family and its rotating timestamp/context companions). Google
+// sets the same session on several login domains, so the copies on youtube.com
+// and google.<ccTLD> are as sensitive as the ones on google.com. Names match
+// exactly, as Chrome stores them, except that any name starting with
+// __Secure-1PSID or __Secure-3PSID (1PSID, 1PSIDTS, 1PSIDCC and any new
+// variant Google adds) matches by prefix. See https://policies.google.com/technologies/cookies.
+var googleAccountSessionCookies = map[string]bool{
+	"SID": true, "HSID": true, "SSID": true, "APISID": true, "SAPISID": true,
+	"SIDCC": true, "LSID": true, "OSID": true, "LOGIN_INFO": true,
+	"__Secure-1PAPISID": true, "__Secure-3PAPISID": true,
+	"__Secure-OSID": true, "__Host-1PLSID": true, "__Host-3PLSID": true,
+	"__Host-GAPS": true,
+}
+
+var googleAccountSessionCookiePrefixes = []string{"__Secure-1PSID", "__Secure-3PSID"}
+
+// isGoogleAccountSessionCookie reports whether c is a Google login session
+// cookie on a Google login domain. Such a cookie is never shipped: using the
+// copy on another machine makes Google see one session used from two devices
+// and revoke it, which signs the source Mac out. The copy cannot work on the
+// sink either (see README: DBSC).
+func isGoogleAccountSessionCookie(c Cookie) bool {
+	if !isGoogleLoginHost(c.HostKey) {
+		return false
+	}
+	if googleAccountSessionCookies[c.Name] {
+		return true
+	}
+	for _, p := range googleAccountSessionCookiePrefixes {
+		if strings.HasPrefix(c.Name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGoogleLoginHost reports whether host is youtube.com, google.<tld> or
+// google.<sld>.<cc> (google.co.uk, google.com.au), or a subdomain of any of them.
+func isGoogleLoginHost(host string) bool {
+	host = strings.ToLower(strings.TrimPrefix(host, "."))
+	if hostMatchesSuffix(host, []string{"youtube.com"}) {
+		return true
+	}
+	labels := strings.Split(host, ".")
+	for i, l := range labels {
+		if l != "google" {
+			continue
+		}
+		rest := len(labels) - i - 1
+		if rest == 1 || (rest == 2 && (labels[i+1] == "co" || labels[i+1] == "com")) {
+			return true
+		}
+	}
+	return false
 }
 
 // DBSCDecision is the routing verdict for one cookie under the heuristic.
@@ -86,6 +145,11 @@ type DBSCResult struct {
 // selects hard-skip mode over the default ship+warn. The function is pure and
 // never mutates the cookie.
 func ClassifyDBSC(c Cookie, now time.Time, skip bool) (DBSCDecision, string) {
+	// Checked before the Secure early return and regardless of skip mode.
+	if isGoogleAccountSessionCookie(c) {
+		return DBSCSkip, fmt.Sprintf("Google account session cookie %q on %q is never copied: using it on another machine makes Google revoke the session and signs this Mac out; sign the sink's Chrome into the account instead (see README: DBSC)", c.Name, c.HostKey)
+	}
+
 	// DBSC binds session/auth cookies, which are always Secure. A non-secure
 	// cookie is never a DBSC credential, so it is never suspect. This is also
 	// what keeps ordinary short-lived preference/analytics cookies clean.
