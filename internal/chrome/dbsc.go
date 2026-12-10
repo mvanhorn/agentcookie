@@ -48,17 +48,18 @@ var dbscKnownHosts = []string{
 // session (the SID family and its rotating timestamp/context companions). Google
 // sets the same session on several login domains, so the copies on youtube.com
 // and google.<ccTLD> are as sensitive as the ones on google.com. Names match
-// exactly, as Chrome stores them. See https://policies.google.com/technologies/cookies.
+// exactly, as Chrome stores them, except that any name starting with
+// __Secure-1PSID or __Secure-3PSID (1PSID, 1PSIDTS, 1PSIDCC and any new
+// variant Google adds) matches by prefix. See https://policies.google.com/technologies/cookies.
 var googleAccountSessionCookies = map[string]bool{
 	"SID": true, "HSID": true, "SSID": true, "APISID": true, "SAPISID": true,
 	"SIDCC": true, "LSID": true, "OSID": true, "LOGIN_INFO": true,
-	"__Secure-1PSID": true, "__Secure-3PSID": true,
-	"__Secure-1PSIDTS": true, "__Secure-3PSIDTS": true,
-	"__Secure-1PSIDCC": true, "__Secure-3PSIDCC": true,
 	"__Secure-1PAPISID": true, "__Secure-3PAPISID": true,
 	"__Secure-OSID": true, "__Host-1PLSID": true, "__Host-3PLSID": true,
 	"__Host-GAPS": true,
 }
+
+var googleAccountSessionCookiePrefixes = []string{"__Secure-1PSID", "__Secure-3PSID"}
 
 // isGoogleAccountSessionCookie reports whether c is a Google login session
 // cookie on a Google login domain. Such a cookie is never shipped: using the
@@ -66,7 +67,18 @@ var googleAccountSessionCookies = map[string]bool{
 // and revoke it, which signs the source Mac out. The copy cannot work on the
 // sink either (see README: DBSC).
 func isGoogleAccountSessionCookie(c Cookie) bool {
-	return googleAccountSessionCookies[c.Name] && isGoogleLoginHost(c.HostKey)
+	if !isGoogleLoginHost(c.HostKey) {
+		return false
+	}
+	if googleAccountSessionCookies[c.Name] {
+		return true
+	}
+	for _, p := range googleAccountSessionCookiePrefixes {
+		if strings.HasPrefix(c.Name, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // isGoogleLoginHost reports whether host is youtube.com, google.<tld> or
@@ -78,7 +90,11 @@ func isGoogleLoginHost(host string) bool {
 	}
 	labels := strings.Split(host, ".")
 	for i, l := range labels {
-		if rest := len(labels) - i - 1; l == "google" && (rest == 1 || rest == 2) {
+		if l != "google" {
+			continue
+		}
+		rest := len(labels) - i - 1
+		if rest == 1 || (rest == 2 && (labels[i+1] == "co" || labels[i+1] == "com")) {
 			return true
 		}
 	}

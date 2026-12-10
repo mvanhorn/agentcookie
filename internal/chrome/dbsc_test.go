@@ -143,6 +143,12 @@ func TestClassifyDBSC(t *testing.T) {
 			reasonIs: "Google account session",
 		},
 		{
+			name:     "new variant of the __Secure-1PSID family on youtube.com is never shipped",
+			cookie:   longLived(".youtube.com", "__Secure-1PSIDRTS", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
 			name:     "Google country domain session cookie is never shipped",
 			cookie:   longLived(".google.co.uk", "SAPISID", 1, now),
 			want:     DBSCSkip,
@@ -189,6 +195,18 @@ func TestClassifyDBSC(t *testing.T) {
 			cookie:   longLived("google.example.evil.com", "SID", 1, now),
 			want:     DBSCShip,
 			reasonIs: "",
+		},
+		{
+			name:     "SID on a non-Google google.<label>.com host ships clean",
+			cookie:   longLived("google.example.com", "SID", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "Google com.<cc> country domain session cookie is never shipped",
+			cookie:   longLived(".google.com.au", "SAPISID", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
 		},
 	}
 
