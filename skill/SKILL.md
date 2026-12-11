@@ -202,14 +202,13 @@ In plain language. Example:
 
 Install agentcookie on both Macs as in Step 2 (release tarball and `install-beta.sh`), and confirm both are on the tailnet. Take the exact names from `tailscale status`; never guess a name or use a raw IP.
 
-1. On the source Mac, list sinks that are already configured and remove a stale one for the same machine:
+1. On the source Mac, list the sinks that are already configured:
 
    ```bash
    agentcookie sinks list
-   agentcookie sinks remove <old-sink>
    ```
 
-   If the source already has a sink and you are adding another Mac, pass `--add-sink` to the wizard instead of removing it. If the wizard says `source.yaml` pairs with a different sink, it names both commands.
+   If the source already has a sink, pass `--add-sink` to the wizard in the next step. To replace a Mac, pair the new one with `--add-sink` first, then remove the old one with `agentcookie sinks remove <old-sink>` (it refuses to remove the only sink). If the wizard says `source.yaml` pairs with a different sink, it gives the same order.
 
 2. Run the source wizard (background, or a tool timeout over 10 minutes). If port 9998 is in use, run `launchctl bootout gui/$(id -u)/dev.agentcookie.source` first (stopping it is not enough because KeepAlive restarts it) and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist` afterwards:
 

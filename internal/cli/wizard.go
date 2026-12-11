@@ -870,7 +870,9 @@ func guardConfigPeerMismatch(role, path, wantPeer string) error {
 		return nil
 	}
 	if role == "source" {
-		return fmt.Errorf("existing source.yaml pairs with sink %q but --peer is %q.\n  To replace the old sink: agentcookie sinks remove %s, then run this install again.\n  To keep both sinks: add --add-sink.\n  (--force rewrites peer.hostname but leaves the old sink's key and entry behind.)", existing, wantPeer, existing)
+		// Pair the replacement first: `sinks remove` refuses to remove the
+		// only sink when no teammates are configured.
+		return fmt.Errorf("existing source.yaml pairs with sink %q but --peer is %q.\n  To replace it: run this install again with --add-sink, then agentcookie sinks remove %s.\n  (Skip the remove to keep both sinks. --force rewrites peer.hostname but leaves the old sink's key and entry behind.)", existing, wantPeer, existing)
 	}
 	return fmt.Errorf("existing %s.yaml has peer.hostname %q but --peer is %q; pass --force to overwrite (otherwise pair handshake will save a key the running daemon cannot find)", role, existing, wantPeer)
 }

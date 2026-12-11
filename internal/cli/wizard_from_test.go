@@ -213,6 +213,10 @@ func TestGuardConfigPeerMismatchNamesBothFixes(t *testing.T) {
 			t.Errorf("source mismatch error missing %q: %v", want, err)
 		}
 	}
+	msg := err.Error()
+	if strings.Index(msg, "--add-sink") > strings.Index(msg, "sinks remove") {
+		t.Errorf("--add-sink must come before sinks remove (remove refuses the only sink): %v", err)
+	}
 }
 
 func writeSinkPeer(t *testing.T, peer string) string {
