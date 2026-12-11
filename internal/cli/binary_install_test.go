@@ -312,7 +312,7 @@ func TestBinaryInstall_NoDaemonKnownFallbackIsNonDestructive(t *testing.T) {
 	if strings.Contains(low, "rm ") || strings.Contains(low, "delete") {
 		t.Errorf("fallback remediation must not recommend deleting: %q", c.Remediation)
 	}
-	if !strings.Contains(c.Remediation, "same --as and --peer flags") {
+	if !strings.Contains(c.Remediation, "same flags you used before (a sink also needs its --code and --pair-url)") {
 		t.Errorf("remediation should mention the flags to reuse: %q", c.Remediation)
 	}
 }
