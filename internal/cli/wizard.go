@@ -140,15 +140,7 @@ func runWizardInstall(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		if wizardPeer == "" {
-			wizardPeer = peer
-			if role == "sink" {
-				if kept := configuredSinkPeerForFrom(cmd.Context(), filepath.Join(common.ConfigDir, "sink.yaml"), peer); kept != "" {
-					fmt.Fprintf(os.Stderr, "agentcookie wizard: keeping sink.yaml peer.hostname %q (same tailnet node as --from %q)\n", kept, peer)
-					wizardPeer = kept
-				}
-			}
-		}
+		wizardPeer = sinkPeerFor(cmd.Context(), role, wizardPeer, peer, filepath.Join(common.ConfigDir, "sink.yaml"))
 		wizardPairURL = pairURL
 	}
 	if wizardPeer == "" {
@@ -875,6 +867,24 @@ func guardConfigPeerMismatch(role, path, wantPeer string) error {
 		return fmt.Errorf("existing source.yaml pairs with sink %q but --peer is %q.\n  To replace it: run this install again with --add-sink, then agentcookie sinks remove %s.\n  (Skip the remove to keep both sinks. --force rewrites peer.hostname but leaves the old sink's key and entry behind.)", existing, wantPeer, existing)
 	}
 	return fmt.Errorf("existing %s.yaml has peer.hostname %q but --peer is %q; pass --force to overwrite (otherwise pair handshake will save a key the running daemon cannot find)", role, existing, wantPeer)
+}
+
+// sinkPeerFor picks the peer name to use once --from has resolved to
+// fromPeer. An explicit --peer always wins. Otherwise a sink keeps the
+// peer.hostname already in sinkPath when it is the same tailnet node as
+// fromPeer (so a short configured name is not rewritten to the full
+// MagicDNS name); in every other case the name from --from is used.
+func sinkPeerFor(ctx context.Context, role, explicitPeer, fromPeer, sinkPath string) string {
+	if explicitPeer != "" {
+		return explicitPeer
+	}
+	if role == "sink" {
+		if kept := configuredSinkPeerForFrom(ctx, sinkPath, fromPeer); kept != "" {
+			fmt.Fprintf(os.Stderr, "agentcookie wizard: keeping sink.yaml peer.hostname %q (same tailnet node as --from %q)\n", kept, fromPeer)
+			return kept
+		}
+	}
+	return fromPeer
 }
 
 // configuredSinkPeerForFrom returns the peer.hostname already in sinkPath when

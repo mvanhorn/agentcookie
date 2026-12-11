@@ -273,6 +273,28 @@ func TestConfiguredSinkPeerForFrom(t *testing.T) {
 	}
 }
 
+func TestSinkPeerFor(t *testing.T) {
+	stubTailnet(t, miniStatus(), nil)
+	const from = "bens-macbook-src.tail1.ts.net"
+	ctx := context.Background()
+	short := writeSinkPeer(t, "bens-macbook-src")
+
+	cases := []struct {
+		name, role, explicit, path, want string
+	}{
+		{"sink keeps same-node short name", "sink", "", short, "bens-macbook-src"},
+		{"explicit --peer wins over sink.yaml", "sink", "custom-name", short, "custom-name"},
+		{"source never uses sink.yaml", "source", "", short, from},
+		{"different node falls back to --from", "sink", "", writeSinkPeer(t, "jamess-mac-mini.tail1.ts.net"), from},
+		{"no sink.yaml falls back to --from", "sink", "", filepath.Join(t.TempDir(), "sink.yaml"), from},
+	}
+	for _, c := range cases {
+		if got := sinkPeerFor(ctx, c.role, c.explicit, from, c.path); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestSinkShouldPair(t *testing.T) {
 	const from = "bens-macbook.tail1.ts.net"
 	cases := []struct {
