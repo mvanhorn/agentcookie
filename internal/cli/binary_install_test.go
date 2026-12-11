@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mvanhorn/agentcookie/internal/launchd"
 	"github.com/mvanhorn/agentcookie/internal/macapp"
@@ -59,7 +60,49 @@ func TestBinaryInstall_IdenticalOK(t *testing.T) {
 	}
 }
 
-func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
+// assertChoiceOnly checks the remediation never recommends deleting anything
+// and instead names the daemon's copy and asks the user to choose.
+func assertChoiceOnly(t *testing.T, c Check, daemon string) {
+	t.Helper()
+	if c.Severity != SeverityWarn {
+		t.Fatalf("got %s: %s", c.Severity, c.Detail)
+	}
+	low := strings.ToLower(strings.ReplaceAll(c.Remediation, daemon, ""))
+	for _, bad := range []string{"rm ", "delete", "stale"} {
+		if strings.Contains(low, bad) {
+			t.Errorf("remediation must not recommend deleting (%q): %q", bad, c.Remediation)
+		}
+	}
+	if !strings.Contains(c.Remediation, daemon) || !strings.Contains(c.Remediation, "choose") ||
+		!strings.Contains(c.Remediation, "wizard install") {
+		t.Errorf("remediation should name the daemon copy and ask the user to choose: %q", c.Remediation)
+	}
+}
+
+func TestBinaryInstall_NewerBuildInGoBinIsNeverDeleted(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "older-build-a")
+	newer := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "newer-build-bbbbbb")
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(newer, later, later); err != nil {
+		t.Fatal(err)
+	}
+	daemons := map[string][]string{daemon: {"source"}}
+	pathDirs := []string{filepath.Dir(newer), filepath.Dir(daemon)}
+	c := binaryInstallCheckWith([]string{newer, daemon}, daemons, pathDirs, "")
+	assertChoiceOnly(t, c, daemon)
+	if !strings.Contains(c.Detail, newer+" (built ") || !strings.Contains(c.Detail, daemon+" (runs the source daemon)") {
+		t.Errorf("detail should list the newer copy with its build time and label the daemon: %q", c.Detail)
+	}
+	if strings.Contains(c.Remediation, newer) {
+		t.Errorf("remediation must not single out the newer copy: %q", c.Remediation)
+	}
+}
+
+func TestBinaryInstall_NamesDaemonCopyAndAsksForChoice(t *testing.T) {
 	// Resolved, because the check reports symlink-resolved paths and macOS
 	// temp dirs sit behind the /var -> /private/var link.
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -71,7 +114,7 @@ func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
 	daemon := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "fresh-build-ccccc")
 	daemons := map[string][]string{daemon: {"source"}}
 
-	t.Run("daemon dir on PATH gets rm for each stale copy", func(t *testing.T) {
+	t.Run("daemon dir on PATH lists copies and asks for a choice", func(t *testing.T) {
 		c := binaryInstallCheckWith([]string{stale, other, daemon}, daemons, []string{filepath.Dir(daemon)}, "")
 		if c.Severity != SeverityWarn {
 			t.Fatalf("got %s: %s", c.Severity, c.Detail)
@@ -79,12 +122,14 @@ func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
 		if !strings.Contains(c.Detail, daemon+" (runs the source daemon)") {
 			t.Errorf("detail should mark the daemon's copy: %q", c.Detail)
 		}
-		want := "rm " + other + " " + stale
-		if !strings.Contains(c.Remediation, want) {
-			t.Errorf("remediation should contain %q: %q", want, c.Remediation)
+		assertChoiceOnly(t, c, daemon)
+		for _, p := range []string{other, stale} {
+			if !strings.Contains(c.Detail, p+" (built ") {
+				t.Errorf("detail should list %s with its build time: %q", p, c.Detail)
+			}
 		}
-		if strings.Contains(c.Remediation, "export PATH") || strings.Contains(c.Remediation, "rm "+daemon) {
-			t.Errorf("remediation must not touch the daemon's copy or PATH: %q", c.Remediation)
+		if strings.Contains(c.Remediation, "export PATH") {
+			t.Errorf("daemon dir is on PATH, no PATH hint: %q", c.Remediation)
 		}
 	})
 
@@ -93,9 +138,7 @@ func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
 		if !strings.Contains(c.Remediation, `export PATH="`+filepath.Dir(daemon)+`:$PATH"`) {
 			t.Errorf("remediation should add the daemon dir to PATH: %q", c.Remediation)
 		}
-		if !strings.Contains(c.Remediation, "rm "+stale) {
-			t.Errorf("remediation should still remove the stale copy: %q", c.Remediation)
-		}
+		assertChoiceOnly(t, c, daemon)
 	})
 
 	t.Run("daemon reached through a PATH symlink gets no PATH hint", func(t *testing.T) {
@@ -107,8 +150,9 @@ func TestBinaryInstall_NamesDaemonCopyAndStaleFix(t *testing.T) {
 			t.Fatal(err)
 		}
 		c := binaryInstallCheckWith([]string{stale, daemon}, daemons, []string{link}, "")
-		if strings.Contains(c.Remediation, "export PATH") || !strings.Contains(c.Remediation, "rm "+stale) {
-			t.Errorf("symlinked daemon on PATH should only get rm: %q", c.Remediation)
+		assertChoiceOnly(t, c, daemon)
+		if strings.Contains(c.Remediation, "export PATH") {
+			t.Errorf("symlinked daemon on PATH needs no PATH hint: %q", c.Remediation)
 		}
 	})
 
@@ -176,10 +220,11 @@ func TestBinaryInstall_SelfNotInstalled(t *testing.T) {
 		}
 	})
 
-	t.Run("stale copy off PATH gets rm and no PATH clause", func(t *testing.T) {
+	t.Run("other copy off PATH asks for a choice and no PATH clause", func(t *testing.T) {
 		c := binaryInstallCheckWith([]string{daemon, stale}, daemons, []string{filepath.Dir(daemon)}, daemon)
-		if !strings.Contains(c.Remediation, "rm "+stale) || strings.Contains(c.Detail, "on PATH may not be") {
-			t.Errorf("got %q / %q", c.Detail, c.Remediation)
+		assertChoiceOnly(t, c, daemon)
+		if strings.Contains(c.Detail, "on PATH may not be") {
+			t.Errorf("got %q", c.Detail)
 		}
 		if strings.Contains(c.Detail, "not installed") {
 			t.Errorf("self is the daemon copy, no label: %q", c.Detail)
@@ -198,7 +243,7 @@ func TestBinaryInstall_SelfNotInstalled(t *testing.T) {
 
 	t.Run("no daemon and nothing on PATH still avoids rm", func(t *testing.T) {
 		c := binaryInstallCheckWith([]string{daemon}, nil, nil, scratch)
-		if strings.Contains(c.Remediation, "rm ") || strings.Contains(c.Remediation, "delete the stale copy") ||
+		if strings.Contains(c.Remediation, "rm ") || strings.Contains(c.Remediation, "delete") ||
 			!strings.Contains(c.Remediation, "not installed") {
 			t.Errorf("got %q", c.Remediation)
 		}
@@ -206,9 +251,10 @@ func TestBinaryInstall_SelfNotInstalled(t *testing.T) {
 
 	t.Run("PATH copy differing from the daemon keeps the PATH clause", func(t *testing.T) {
 		c := binaryInstallCheckWith([]string{daemon, stale}, daemons, []string{filepath.Dir(stale)}, daemon)
-		if !strings.Contains(c.Detail, "on PATH may not be the one your daemon runs") || !strings.Contains(c.Remediation, "rm "+stale) {
-			t.Errorf("got %q / %q", c.Detail, c.Remediation)
+		if !strings.Contains(c.Detail, "on PATH may not be the one your daemon runs") {
+			t.Errorf("got %q", c.Detail)
 		}
+		assertChoiceOnly(t, c, daemon)
 	})
 }
 

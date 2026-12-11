@@ -457,7 +457,7 @@ func checkSecretCoverage() Check {
 }
 
 // binaryInstallReport catches the footgun where multiple agentcookie binaries
-// exist on the machine (e.g. ~/go/bin/agentcookie stale on PATH while the
+// exist on the machine (e.g. ~/go/bin/agentcookie on PATH while the
 // daemon runs ~/bin/agentcookie). When they differ, the binary a user invokes
 // for status/doctor may not be the one the daemon runs, producing misleading
 // output. WARN, never FAIL.
@@ -508,9 +508,10 @@ func binaryInstallCheckFrom(candidates []string) Check {
 
 // binaryInstallCheckWith also takes the binaries LaunchAgents run (path to
 // roles), the PATH directories and the path of the running doctor. With them
-// the WARN marks the daemon's copy and gives the exact fix; without them the
-// remediation stays generic. A doctor binary that is not an installed copy is
-// compared but never listed as stale.
+// the WARN marks the daemon's copy and asks the user to choose which build to
+// keep; without them the remediation stays generic. Doctor never recommends
+// deleting a copy, since it cannot know which build the user wants. A doctor
+// binary that is not an installed copy is compared but never listed as one.
 func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pathDirs []string, self string) Check {
 	c, _ := binaryInstallEval(candidates, daemons, pathDirs, self)
 	return c
@@ -572,7 +573,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		}
 	}
 	paths := make([]string, 0, len(infos))
-	var stale []string
+	var others []string
 	namedDaemons := map[string]bool{}
 	for _, in := range infos {
 		label := in.path
@@ -582,7 +583,8 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		} else if in.path == selfNotInstalled {
 			label += " (this doctor's own binary, not installed)"
 		} else {
-			stale = append(stale, in.path)
+			others = append(others, in.path)
+			label += " (built " + in.mod.Format("2006-01-02 15:04") + ")"
 		}
 		paths = append(paths, label)
 	}
@@ -594,11 +596,12 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	if onPath := agentcookiesOnPath(pathDirs); len(onPath) > 0 {
 		pathCopy = onPath[0]
 	}
-	remediation := "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon"
-	// Only a known daemon copy makes the other copies provably stale; without
-	// one, never suggest rm.
-	if len(stale) > 0 && len(namedDaemons) > 0 {
-		remediation = "remove the stale copy: rm " + strings.Join(stale, " ")
+	remediation := "choose the build to keep, then reinstall it to a single location (`agentcookie wizard install` from it) so status/doctor reflect the running daemon"
+	// Doctor cannot tell which copy the user wants, so it never suggests
+	// deleting one: it names the daemon's copy and asks for a choice.
+	if len(others) > 0 && len(namedDaemons) > 0 {
+		running := slices.Sorted(maps.Keys(namedDaemons))
+		remediation = fmt.Sprintf("the daemon runs %s; choose the build to keep, then either re-run `agentcookie wizard install` from it (the daemon switches to it) or, if you keep the daemon's build, remove the other copies yourself", strings.Join(running, ", "))
 		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
 			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
 		}
