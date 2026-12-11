@@ -94,8 +94,8 @@ func TestBinaryInstall_NewerBuildInGoBinIsNeverDeleted(t *testing.T) {
 	pathDirs := []string{filepath.Dir(newer), filepath.Dir(daemon)}
 	c := binaryInstallCheckWith([]string{newer, daemon}, daemons, pathDirs, "")
 	assertChoiceOnly(t, c, daemon)
-	if !strings.Contains(c.Detail, newer+" (built ") || !strings.Contains(c.Detail, daemon+" (runs the source daemon)") {
-		t.Errorf("detail should list the newer copy with its build time and label the daemon: %q", c.Detail)
+	if !strings.Contains(c.Detail, newer+" (modified ") || !strings.Contains(c.Detail, daemon+" (runs the source daemon)") {
+		t.Errorf("detail should list the newer copy with its modified time and label the daemon: %q", c.Detail)
 	}
 	if strings.Contains(c.Remediation, newer) {
 		t.Errorf("remediation must not single out the newer copy: %q", c.Remediation)
@@ -124,8 +124,8 @@ func TestBinaryInstall_NamesDaemonCopyAndAsksForChoice(t *testing.T) {
 		}
 		assertChoiceOnly(t, c, daemon)
 		for _, p := range []string{other, stale} {
-			if !strings.Contains(c.Detail, p+" (built ") {
-				t.Errorf("detail should list %s with its build time: %q", p, c.Detail)
+			if !strings.Contains(c.Detail, p+" (modified ") {
+				t.Errorf("detail should list %s with its modified time: %q", p, c.Detail)
 			}
 		}
 		if strings.Contains(c.Remediation, "export PATH") {
@@ -294,5 +294,25 @@ func TestDeferDaemonBinaryPath_UsesBinaryInstallNames(t *testing.T) {
 	}
 	if got := deferDaemonBinaryPath(warn, named, []string{src, goneSink}); got != warn {
 		t.Errorf("missing sink binary must keep the WARN: %+v", got)
+	}
+}
+
+func TestBinaryInstall_NoDaemonKnownFallbackIsNonDestructive(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "build-aaaa")
+	b := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "build-bbbbbb")
+	c := binaryInstallCheckWith([]string{a, b}, nil, []string{filepath.Dir(a)}, "")
+	if c.Severity != SeverityWarn {
+		t.Fatalf("got %s: %s", c.Severity, c.Detail)
+	}
+	low := strings.ToLower(c.Remediation)
+	if strings.Contains(low, "rm ") || strings.Contains(low, "delete") {
+		t.Errorf("fallback remediation must not recommend deleting: %q", c.Remediation)
+	}
+	if !strings.Contains(c.Remediation, "same --as and --peer flags") {
+		t.Errorf("remediation should mention the flags to reuse: %q", c.Remediation)
 	}
 }

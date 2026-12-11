@@ -584,7 +584,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 			label += " (this doctor's own binary, not installed)"
 		} else {
 			hasOther = true
-			label += " (built " + in.mod.Format("2006-01-02 15:04") + ")"
+			label += " (modified " + in.mod.Format("2006-01-02 15:04") + ")"
 		}
 		paths = append(paths, label)
 	}
@@ -596,10 +596,10 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	if onPath := agentcookiesOnPath(pathDirs); len(onPath) > 0 {
 		pathCopy = onPath[0]
 	}
-	remediation := "choose the build to keep, then reinstall it to a single location (`agentcookie wizard install` from it) so status/doctor reflect the running daemon"
+	remediation := "choose the build to keep, then reinstall it to a single location (re-run `agentcookie wizard install` from it with the same --as and --peer flags you used before) so status/doctor reflect the running daemon"
 	if hasOther && len(namedDaemons) > 0 {
 		running := slices.Sorted(maps.Keys(namedDaemons))
-		remediation = fmt.Sprintf("the daemon runs %s; choose the build to keep, then either re-run `agentcookie wizard install` from it (the daemon switches to it) or, if you keep the daemon's build, remove the other copies yourself", strings.Join(running, ", "))
+		remediation = fmt.Sprintf("the daemon runs %s; choose the build to keep, then either re-run `agentcookie wizard install` from it with the same --as and --peer flags you used before (the daemon switches to it) or, if you keep the daemon's build, remove the other copies yourself", strings.Join(running, ", "))
 		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
 			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
 		}
