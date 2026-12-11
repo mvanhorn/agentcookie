@@ -142,6 +142,12 @@ func runWizardInstall(cmd *cobra.Command, args []string) error {
 		}
 		if wizardPeer == "" {
 			wizardPeer = peer
+			if role == "sink" {
+				if kept := configuredSinkPeerForFrom(cmd.Context(), filepath.Join(common.ConfigDir, "sink.yaml"), peer); kept != "" {
+					fmt.Fprintf(os.Stderr, "agentcookie wizard: keeping sink.yaml peer.hostname %q (same tailnet node as --from %q)\n", kept, peer)
+					wizardPeer = kept
+				}
+			}
 		}
 		wizardPairURL = pairURL
 	}
@@ -867,6 +873,38 @@ func guardConfigPeerMismatch(role, path, wantPeer string) error {
 		return fmt.Errorf("existing source.yaml pairs with sink %q but --peer is %q.\n  To replace the old sink: agentcookie sinks remove %s, then run this install again.\n  To keep both sinks: add --add-sink.\n  (--force rewrites peer.hostname but leaves the old sink's key and entry behind.)", existing, wantPeer, existing)
 	}
 	return fmt.Errorf("existing %s.yaml has peer.hostname %q but --peer is %q; pass --force to overwrite (otherwise pair handshake will save a key the running daemon cannot find)", role, existing, wantPeer)
+}
+
+// configuredSinkPeerForFrom returns the peer.hostname already in sinkPath when
+// it names the same tailnet node as from (a short name vs the full MagicDNS
+// name), so the guard does not refuse a spelling-only difference. It returns ""
+// when there is no config, the name is the same, or the name resolves to a
+// different, unknown or ambiguous node; the guard then decides as before.
+func configuredSinkPeerForFrom(ctx context.Context, sinkPath, from string) string {
+	if !fileExists(sinkPath) {
+		return ""
+	}
+	cfg, err := config.LoadSink(filepath.Dir(sinkPath))
+	if err != nil {
+		return ""
+	}
+	existing := cfg.Peer.Hostname
+	if existing == "" || existing == from {
+		return ""
+	}
+	st, err := tsclient.CurrentStatus(ctx)
+	if err != nil {
+		return ""
+	}
+	want, err := st.ResolvePeerNode(from)
+	if err != nil {
+		return ""
+	}
+	have, err := st.ResolvePeerNode(existing)
+	if err != nil || have.ID != want.ID {
+		return ""
+	}
+	return existing
 }
 
 // pairingInfoWriter intercepts the source-side pairing announcement and writes

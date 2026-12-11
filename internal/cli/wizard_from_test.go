@@ -215,6 +215,60 @@ func TestGuardConfigPeerMismatchNamesBothFixes(t *testing.T) {
 	}
 }
 
+func writeSinkPeer(t *testing.T, peer string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sink.yaml")
+	if err := os.WriteFile(path, []byte("listen:\n  addr: 100.64.0.1:9999\npeer:\n  hostname: "+peer+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestConfiguredSinkPeerForFrom(t *testing.T) {
+	stubTailnet(t, miniStatus(), nil)
+	prev := wizardForce
+	wizardForce = false
+	defer func() { wizardForce = prev }()
+	const from = "bens-macbook-src.tail1.ts.net"
+	ctx := context.Background()
+
+	// Short configured name, full --from: same node, keep the short name.
+	path := writeSinkPeer(t, "bens-macbook-src")
+	kept := configuredSinkPeerForFrom(ctx, path, from)
+	if kept != "bens-macbook-src" {
+		t.Fatalf("kept = %q; want the configured short name", kept)
+	}
+	if err := guardConfigPeerMismatch("sink", path, kept); err != nil {
+		t.Errorf("guard refused the kept name without --force: %v", err)
+	}
+	if wizardForce {
+		t.Error("--force must not be needed or set")
+	}
+
+	// Different node: nothing kept, guard refuses.
+	for _, name := range []string{"jamess-mac-mini.tail1.ts.net", "ghost", "jamess-mac-mini"} {
+		path = writeSinkPeer(t, name)
+		if got := configuredSinkPeerForFrom(ctx, path, from); got != "" {
+			t.Errorf("configured %q (other/unknown/ambiguous) kept as %q", name, got)
+		}
+		if err := guardConfigPeerMismatch("sink", path, from); err == nil {
+			t.Errorf("guard must still refuse configured %q vs %q", name, from)
+		}
+	}
+
+	// Identical name, missing file, no tailscale: nothing to keep.
+	if got := configuredSinkPeerForFrom(ctx, writeSinkPeer(t, from), from); got != "" {
+		t.Errorf("identical name kept as %q", got)
+	}
+	if got := configuredSinkPeerForFrom(ctx, filepath.Join(t.TempDir(), "sink.yaml"), from); got != "" {
+		t.Errorf("missing file kept as %q", got)
+	}
+	stubTailnet(t, nil, tsclient.ErrNotInstalled)
+	if got := configuredSinkPeerForFrom(ctx, writeSinkPeer(t, "bens-macbook-src"), from); got != "" {
+		t.Errorf("no tailscale kept %q", got)
+	}
+}
+
 func TestSinkShouldPair(t *testing.T) {
 	const from = "bens-macbook.tail1.ts.net"
 	cases := []struct {
