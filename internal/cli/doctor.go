@@ -573,7 +573,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		}
 	}
 	paths := make([]string, 0, len(infos))
-	var others []string
+	hasOther := false
 	namedDaemons := map[string]bool{}
 	for _, in := range infos {
 		label := in.path
@@ -583,7 +583,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		} else if in.path == selfNotInstalled {
 			label += " (this doctor's own binary, not installed)"
 		} else {
-			others = append(others, in.path)
+			hasOther = true
 			label += " (built " + in.mod.Format("2006-01-02 15:04") + ")"
 		}
 		paths = append(paths, label)
@@ -597,9 +597,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		pathCopy = onPath[0]
 	}
 	remediation := "choose the build to keep, then reinstall it to a single location (`agentcookie wizard install` from it) so status/doctor reflect the running daemon"
-	// Doctor cannot tell which copy the user wants, so it never suggests
-	// deleting one: it names the daemon's copy and asks for a choice.
-	if len(others) > 0 && len(namedDaemons) > 0 {
+	if hasOther && len(namedDaemons) > 0 {
 		running := slices.Sorted(maps.Keys(namedDaemons))
 		remediation = fmt.Sprintf("the daemon runs %s; choose the build to keep, then either re-run `agentcookie wizard install` from it (the daemon switches to it) or, if you keep the daemon's build, remove the other copies yourself", strings.Join(running, ", "))
 		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
