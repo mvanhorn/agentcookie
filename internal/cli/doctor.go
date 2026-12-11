@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -241,7 +243,7 @@ func buildReport(d doctorDeps) DoctorReport {
 		checks = append(checks, checkSourceStateFrom(st, err))
 		checks = append(checks, checkDBSCFrom(st))
 		checks = append(checks, checkSecretsBusFrom(st))
-		checks = append(checks, checkSourceAdapter(srcCfg, d.SourceAdapterCookiesExists, d.SourceAdapterPassword, d.SourceAdapterDecrypt))
+		checks = append(checks, checkSourceAdapter(srcCfg, d.SourceAdapterCookiesExists, d.SourceAdapterPassword, d.SourceAdapterDecrypt, st))
 	} else {
 		checks = append(checks, Check{
 			Name:     "Source state",
@@ -365,13 +367,15 @@ func buildReport(d doctorDeps) DoctorReport {
 
 	// 13. Binary install. Flags multiple diverging agentcookie binaries so
 	// the on-PATH copy and the daemon's copy don't silently differ.
-	checks = append(checks, checkBinaryInstall())
+	binCheck, binNamedDaemons := binaryInstallReport()
+	checks = append(checks, binCheck)
 
 	// 13a. Daemon binary path. Warns if the daemon's configured binary
 	// differs from the binary running doctor. This catches the common
 	// install-time mistake where a LaunchAgent plist points at ~/bin/agentcookie
 	// while the user runs doctor from ~/go/bin/agentcookie, causing confusion.
-	checks = append(checks, checkDaemonBinaryPath(srcCfg, sinkCfg))
+	daemonCheck, mismatchedDaemons := checkDaemonBinaryPath(srcCfg, sinkCfg)
+	checks = append(checks, deferDaemonBinaryPath(daemonCheck, binNamedDaemons, mismatchedDaemons))
 
 	// 13b. Login Items. Whether the LaunchAgents show as "agentcookie" in
 	// System Settings, and whether a wrapped job can still start. WARN at
@@ -452,54 +456,108 @@ func checkSecretCoverage() Check {
 	}
 }
 
-// checkBinaryInstall catches the footgun where multiple agentcookie binaries
-// exist on the machine (e.g. ~/go/bin/agentcookie stale on PATH while the
+// binaryInstallReport catches the footgun where multiple agentcookie binaries
+// exist on the machine (e.g. ~/go/bin/agentcookie on PATH while the
 // daemon runs ~/bin/agentcookie). When they differ, the binary a user invokes
 // for status/doctor may not be the one the daemon runs, producing misleading
 // output. WARN, never FAIL.
-func checkBinaryInstall() Check {
+// It also reports which daemon copies its WARN named, so the Daemon binary
+// path check can avoid a second warning for the same cause.
+func binaryInstallReport() (Check, map[string]bool) {
 	home, _ := os.UserHomeDir()
 	candidates := []string{
 		filepath.Join(home, "go", "bin", "agentcookie"),
 		filepath.Join(home, "bin", "agentcookie"),
+		filepath.Join(home, ".local", "bin", "agentcookie"),
 		"/usr/local/bin/agentcookie",
 		"/opt/homebrew/bin/agentcookie",
 	}
 	if p, err := exec.LookPath("agentcookie"); err == nil {
 		candidates = append(candidates, p)
 	}
-	if self, err := os.Executable(); err == nil {
-		candidates = append(candidates, self)
+	self, _ := os.Executable()
+	daemons := launchAgentBinaries()
+	for p := range daemons {
+		candidates = append(candidates, p)
 	}
-	return binaryInstallCheckFrom(candidates)
+	return binaryInstallEval(candidates, daemons, filepath.SplitList(os.Getenv("PATH")), self)
 }
 
-// binaryInstallCheckFrom is the testable core of checkBinaryInstall over an
+// launchAgentBinaries maps the agentcookie binary each installed LaunchAgent
+// runs (resolved through symlinks) to the roles that run it. It reads the
+// real program from the plist, not the agentcookie.app launcher in front of
+// it. Empty on Linux, which has no LaunchAgents.
+func launchAgentBinaries() map[string][]string {
+	out := map[string][]string{}
+	if !doctorOnMacOS() {
+		return out
+	}
+	for _, role := range managedRoles {
+		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: role}); p != "" {
+			out[p] = append(out[p], string(role))
+		}
+	}
+	return out
+}
+
+// binaryInstallCheckFrom is the testable core of binaryInstallReport over an
 // explicit candidate list (so tests don't depend on the host's real PATH).
 func binaryInstallCheckFrom(candidates []string) Check {
+	return binaryInstallCheckWith(candidates, nil, nil, "")
+}
+
+// binaryInstallCheckWith also takes the binaries LaunchAgents run (path to
+// roles), the PATH directories and the path of the running doctor. With them
+// the WARN marks the daemon's copy and asks the user to choose which build to
+// keep; without them the remediation stays generic. Doctor never recommends
+// deleting a copy, since it cannot know which build the user wants. A doctor
+// binary that is not an installed copy is compared but never listed as one.
+func binaryInstallCheckWith(candidates []string, daemons map[string][]string, pathDirs []string, self string) Check {
+	c, _ := binaryInstallEval(candidates, daemons, pathDirs, self)
+	return c
+}
+
+// binaryInstallEval is the core of binaryInstallCheckWith; the map reports
+// the set of daemon binaries a WARN named (nil when it did not warn).
+func binaryInstallEval(candidates []string, daemons map[string][]string, pathDirs []string, self string) (Check, map[string]bool) {
 	type binInfo struct {
 		path string
 		size int64
 		mod  time.Time
 	}
 	seen := map[string]binInfo{}
-	for _, c := range candidates {
+	add := func(c string) string {
 		rp, err := filepath.EvalSymlinks(c)
 		if err != nil {
-			continue
+			return ""
 		}
 		if _, ok := seen[rp]; ok {
-			continue
+			return rp
 		}
 		fi, err := os.Stat(rp)
 		if err != nil || fi.IsDir() {
-			continue
+			return ""
 		}
 		seen[rp] = binInfo{path: rp, size: fi.Size(), mod: fi.ModTime()}
+		return rp
+	}
+	for _, c := range candidates {
+		add(c)
+	}
+	// The doctor's own binary joins the comparison but is "not installed" when
+	// it is neither a candidate nor a daemon binary (e.g. a scratch build).
+	selfNotInstalled := ""
+	if self != "" {
+		if rp, err := filepath.EvalSymlinks(self); err == nil {
+			_, installed := seen[rp]
+			if _, isDaemon := daemons[rp]; !installed && !isDaemon && add(rp) != "" {
+				selfNotInstalled = rp
+			}
+		}
 	}
 
 	if len(seen) <= 1 {
-		return Check{Name: "Binary install", Severity: SeverityOK, Detail: "single agentcookie binary on this machine"}
+		return Check{Name: "Binary install", Severity: SeverityOK, Detail: "single agentcookie binary on this machine"}, nil
 	}
 
 	infos := make([]binInfo, 0, len(seen))
@@ -515,51 +573,110 @@ func binaryInstallCheckFrom(candidates []string) Check {
 		}
 	}
 	paths := make([]string, 0, len(infos))
+	hasOther := false
+	namedDaemons := map[string]bool{}
 	for _, in := range infos {
-		paths = append(paths, in.path)
+		label := in.path
+		if roles := daemons[in.path]; len(roles) > 0 {
+			label += " (runs the " + strings.Join(roles, ", ") + " daemon)"
+			namedDaemons[in.path] = true
+		} else if in.path == selfNotInstalled {
+			label += " (this doctor's own binary, not installed)"
+		} else {
+			hasOther = true
+			label += " (modified " + in.mod.Format("2006-01-02 15:04") + ")"
+		}
+		paths = append(paths, label)
 	}
 	if !differ {
-		return Check{Name: "Binary install", Severity: SeverityOK, Detail: fmt.Sprintf("%d identical agentcookie binaries (%s)", len(infos), strings.Join(paths, ", "))}
+		return Check{Name: "Binary install", Severity: SeverityOK, Detail: fmt.Sprintf("%d identical agentcookie binaries (%s)", len(infos), strings.Join(paths, ", "))}, nil
+	}
+	// The copy on PATH: the first PATH entry whose agentcookie resolves.
+	pathCopy := ""
+	if onPath := agentcookiesOnPath(pathDirs); len(onPath) > 0 {
+		pathCopy = onPath[0]
+	}
+	remediation := "choose the build to keep, then reinstall it to a single location (re-run `agentcookie wizard install` from it with the same flags you used before (a sink also needs its --code and --pair-url)) so status/doctor reflect the running daemon"
+	if hasOther && len(namedDaemons) > 0 {
+		running := slices.Sorted(maps.Keys(namedDaemons))
+		remediation = fmt.Sprintf("the daemon runs %s; choose the build to keep, then either re-run `agentcookie wizard install` from it with the same flags you used before (a sink also needs its --code and --pair-url) (the daemon switches to it) or, if you keep the daemon's build, remove the other copies yourself", strings.Join(running, ", "))
+		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
+			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
+		}
+	} else if selfNotInstalled != "" {
+		installed := pathCopy
+		if len(daemons) > 0 {
+			installed = slices.Sorted(maps.Keys(daemons))[0]
+		}
+		if installed != "" {
+			installed = " (" + installed + ")"
+		}
+		remediation = fmt.Sprintf("this doctor is a build that is not installed; run the installed agentcookie%s for an accurate report, or reinstall from this build", installed)
+	}
+	detail := fmt.Sprintf("%d agentcookie binaries differ: %s", len(infos), strings.Join(paths, ", "))
+	if _, pathIsDaemon := daemons[pathCopy]; pathCopy != "" && len(daemons) > 0 && !pathIsDaemon {
+		detail = fmt.Sprintf("%d agentcookie binaries differ; the one on PATH may not be the one your daemon runs: %s", len(infos), strings.Join(paths, ", "))
 	}
 	return Check{
 		Name:        "Binary install",
 		Severity:    SeverityWarn,
-		Detail:      fmt.Sprintf("%d agentcookie binaries differ; the one on PATH may not be the one your daemon runs: %s", len(infos), strings.Join(paths, ", ")),
-		Remediation: "reinstall so every location is the same build, or delete the stale copy, so status/doctor reflect the running daemon",
+		Detail:      detail,
+		Remediation: remediation,
+	}, namedDaemons
+}
+
+// daemonDirOffPath returns the directory of the first daemon binary that no
+// `agentcookie` on pathDirs resolves to, or "". Comparing resolved binaries,
+// not directory strings, keeps a Homebrew-style symlink on PATH (whose target
+// lives in a Cellar directory) from being reported as missing. A nil pathDirs
+// (PATH unknown) reports nothing.
+func daemonDirOffPath(daemons map[string][]string, pathDirs []string) string {
+	if pathDirs == nil {
+		return ""
 	}
+	onPath := agentcookiesOnPath(pathDirs)
+	for _, p := range slices.Sorted(maps.Keys(daemons)) {
+		if !slices.Contains(onPath, p) {
+			return filepath.Dir(p)
+		}
+	}
+	return ""
+}
+
+// agentcookiesOnPath returns the symlink-resolved agentcookie in each of
+// pathDirs that has one, in PATH order.
+func agentcookiesOnPath(pathDirs []string) []string {
+	var out []string
+	for _, d := range pathDirs {
+		if rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie")); err == nil {
+			out = append(out, rp)
+		}
+	}
+	return out
 }
 
 // checkDaemonBinaryPath warns if the daemon's configured binary differs from
 // the binary running this doctor invocation. This catches install-time mistakes
 // where a LaunchAgent plist points at ~/bin/agentcookie while the operator
 // invokes doctor from ~/go/bin/agentcookie.
-func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig) Check {
+// It also returns the symlink-resolved binary paths of the daemons it flags.
+func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig) (Check, []string) {
 	self, err := os.Executable()
 	if err != nil {
 		return Check{
 			Name:     "Daemon binary path",
 			Severity: SeveritySkipped,
 			Detail:   "could not determine this binary's path",
-		}
+		}, nil
 	}
 	self, _ = filepath.EvalSymlinks(self)
 
-	var mismatches []string
-
-	// Check source daemon on macOS (Linux doesn't use LaunchAgents).
-	if srcCfg != nil && !config.IsLinux() {
-		daemonPath := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSource})
-		if daemonPath != "" && daemonPath != self {
-			mismatches = append(mismatches, fmt.Sprintf("source daemon: %s", daemonPath))
-		}
-	}
-
-	// Check sink daemon on macOS.
-	if sinkCfg != nil && !config.IsLinux() {
-		daemonPath := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSink})
-		if daemonPath != "" && daemonPath != self {
-			mismatches = append(mismatches, fmt.Sprintf("sink daemon: %s", daemonPath))
-		}
+	// m.path is already symlink-resolved by extractLaunchAgentBinaryPath, the
+	// same key Binary install uses for daemon copies.
+	var mismatches, resolved []string
+	for _, m := range daemonMismatches(srcCfg, sinkCfg, self) {
+		mismatches = append(mismatches, m.role+" daemon: "+m.path)
+		resolved = append(resolved, m.path)
 	}
 
 	if len(mismatches) == 0 {
@@ -567,7 +684,7 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 			Name:     "Daemon binary path",
 			Severity: SeverityOK,
 			Detail:   fmt.Sprintf("daemon binary matches this invocation (%s)", self),
-		}
+		}, nil
 	}
 
 	return Check{
@@ -575,7 +692,46 @@ func checkDaemonBinaryPath(srcCfg *config.SourceConfig, sinkCfg *config.SinkConf
 		Severity:    SeverityWarn,
 		Detail:      fmt.Sprintf("this doctor runs from %s but daemon(s) configured to use: %s", self, strings.Join(mismatches, ", ")),
 		Remediation: "re-run `agentcookie wizard install` from the binary you want the daemon to use, or reinstall to a single location",
+	}, resolved
+}
+
+type daemonMismatch struct{ role, path string }
+
+// daemonMismatches lists the configured daemons whose binary is not self.
+func daemonMismatches(srcCfg *config.SourceConfig, sinkCfg *config.SinkConfig, self string) []daemonMismatch {
+	var out []daemonMismatch
+	if config.IsLinux() { // Linux doesn't use LaunchAgents.
+		return out
 	}
+	if srcCfg != nil {
+		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSource}); p != "" && p != self {
+			out = append(out, daemonMismatch{"source", p})
+		}
+	}
+	if sinkCfg != nil {
+		if p := extractLaunchAgentBinaryPath(launchd.Spec{Role: launchd.RoleSink}); p != "" && p != self {
+			out = append(out, daemonMismatch{"sink", p})
+		}
+	}
+	return out
+}
+
+// deferDaemonBinaryPath turns a Daemon binary path WARN into INFO when Binary
+// install already named every daemon copy the WARN is about, so one cause gives
+// one warning. A mismatched daemon Binary install did not name keeps its WARN.
+func deferDaemonBinaryPath(c Check, named map[string]bool, mismatched []string) Check {
+	if c.Severity != SeverityWarn || len(mismatched) == 0 {
+		return c
+	}
+	for _, p := range mismatched {
+		if !named[p] {
+			return c
+		}
+	}
+	c.Severity = SeverityInfo
+	c.Detail = "same cause as Binary install above: " + c.Detail
+	c.Remediation = ""
+	return c
 }
 
 // extractLaunchAgentBinaryPath reads the plist file for the given spec and
@@ -786,6 +942,7 @@ func checkSourceAdapter(
 	cookiesExists func(path string) error,
 	passwordFor func(chrome.Browser) (string, error),
 	decryptSmoke func(path string, key []byte) error,
+	srcState *state.SourceState,
 ) Check {
 	if srcCfg == nil {
 		return Check{
@@ -808,7 +965,7 @@ func checkSourceAdapter(
 	}
 
 	if gecko.IsBrowser(srcCfg.Browser.Name) {
-		return checkGeckoSourceAdapter(srcCfg, cookiesExists)
+		return checkGeckoSourceAdapter(srcCfg, cookiesExists, srcState)
 	}
 	b, err := chrome.LookupBrowser(srcCfg.Browser.Name)
 	if err != nil {
@@ -820,6 +977,9 @@ func checkSourceAdapter(
 		}
 	}
 	if err := cookiesExists(srcCfg.Chrome.DBPath); err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck(srcCfg.Chrome.DBPath, srcState)
+		}
 		return Check{
 			Name:        "Source adapter",
 			Severity:    SeverityFail,
@@ -846,6 +1006,9 @@ func checkSourceAdapter(
 		}
 	}
 	if err := decryptSmoke(srcCfg.Chrome.DBPath, key); err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck(srcCfg.Chrome.DBPath, srcState)
+		}
 		if errors.Is(err, errSourceAdapterNoEncryptedCookies) {
 			return Check{
 				Name:        "Source adapter",
@@ -868,10 +1031,13 @@ func checkSourceAdapter(
 	}
 }
 
-func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(path string) error) Check {
+func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(path string) error, srcState *state.SourceState) Check {
 	name := strings.ToLower(strings.TrimSpace(srcCfg.Browser.Name))
 	path := srcCfg.Chrome.DBPath
 	if err := cookiesExists(path); err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck(path, srcState)
+		}
 		return Check{
 			Name:        "Source adapter",
 			Severity:    SeverityFail,
@@ -881,6 +1047,9 @@ func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(pat
 	}
 	cookies, err := gecko.ReadCookies(path, time.Now())
 	if err != nil {
+		if isTCCDenial(err) {
+			return permissionDeniedCheck(path, srcState)
+		}
 		return Check{
 			Name:        "Source adapter",
 			Severity:    SeverityFail,
@@ -895,7 +1064,50 @@ func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(pat
 	}
 }
 
+// doctorOnMacOS reports whether macOS privacy (TCC) rules apply. A seam so
+// tests can exercise both platforms.
+var doctorOnMacOS = func() bool { return !config.IsLinux() }
+
+// isTCCDenial reports whether err is a permission denial that macOS raises
+// when the terminal running doctor lacks access to a browser profile folder.
+func isTCCDenial(err error) bool {
+	return doctorOnMacOS() && errors.Is(err, fs.ErrPermission)
+}
+
+// permissionDeniedCheck reports the Source adapter line for a permission
+// denial (macOS privacy rules or a sandbox) on path. The daemon runs as a
+// signed app with its own grant, so a terminal that is denied is INFO while
+// the daemon's state shows a recent push with no failures, and WARN when the
+// daemon has not pushed lately or is failing too. Never FAIL.
+func permissionDeniedCheck(path string, st *state.SourceState) Check {
+	remediation := "optional: on macOS, grant this terminal Full Disk Access in System Settings > Privacy & Security; inside a sandbox, run doctor outside it"
+	if st != nil && !st.LastPush.IsZero() {
+		age := time.Since(st.LastPush).Round(time.Second)
+		if age <= 24*time.Hour && st.TotalFailures == 0 && failingSinkLabels(st) == "" {
+			return Check{
+				Name:        "Source adapter",
+				Severity:    SeverityInfo,
+				Detail:      fmt.Sprintf("the OS denied this process (macOS privacy rules or a sandbox) from reading %s; the daemon pushed %s ago", path, age),
+				Remediation: remediation,
+			}
+		}
+	}
+	return Check{
+		Name:        "Source adapter",
+		Severity:    SeverityWarn,
+		Detail:      fmt.Sprintf("the OS denied this process (macOS privacy rules or a sandbox) from reading %s, and the daemon has no recent successful push to show it works", path),
+		Remediation: remediation + "; and check `agentcookie status` for the daemon's own error",
+	}
+}
+
 func sourceAdapterDecryptSmoke(path string, key []byte) error {
+	// SQLite's open error does not unwrap to the errno behind it, so open the
+	// file first: a macOS privacy denial then surfaces as fs.ErrPermission.
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	f.Close()
 	result, err := chrome.ProbeCookiesFile(path, key, 1)
 	if err != nil {
 		return err

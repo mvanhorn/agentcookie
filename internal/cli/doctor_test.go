@@ -3,10 +3,13 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -672,7 +675,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 	decryptOK := func(string, []byte) error { return nil }
 
 	t.Run("sink-only skipped", func(t *testing.T) {
-		c := checkSourceAdapter(nil, exists, password, decryptOK)
+		c := checkSourceAdapter(nil, exists, password, decryptOK, nil)
 		if c.Severity != SeveritySkipped {
 			t.Fatalf("got %q, want SKIPPED", c.Severity)
 		}
@@ -683,7 +686,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 			Chrome:  config.ChromeRef{DBPath: "/tmp/Cookies"},
 			Browser: config.BrowserRef{Name: "atlas"},
 		}
-		c := checkSourceAdapter(cfg, exists, password, decryptOK)
+		c := checkSourceAdapter(cfg, exists, password, decryptOK, nil)
 		if c.Severity != SeverityOK {
 			t.Fatalf("got %q (%q), want OK", c.Severity, c.Detail)
 		}
@@ -694,7 +697,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 
 	t.Run("missing cookies path fails loud", func(t *testing.T) {
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/missing"}}
-		c := checkSourceAdapter(cfg, func(string) error { return os.ErrNotExist }, password, decryptOK)
+		c := checkSourceAdapter(cfg, func(string) error { return os.ErrNotExist }, password, decryptOK, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -707,7 +710,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/Cookies"}}
 		c := checkSourceAdapter(cfg, exists, func(chrome.Browser) (string, error) {
 			return "", errors.New("not allowed")
-		}, decryptOK)
+		}, decryptOK, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -723,7 +726,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 		}
 		c := checkSourceAdapter(cfg, exists, password, func(string, []byte) error {
 			return errors.New("bad prefix")
-		})
+		}, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -736,7 +739,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/Cookies"}}
 		c := checkSourceAdapter(cfg, exists, password, func(string, []byte) error {
 			return errSourceAdapterNoEncryptedCookies
-		})
+		}, nil)
 		if c.Severity != SeverityWarn {
 			t.Fatalf("got %q (%q), want WARN", c.Severity, c.Detail)
 		}
@@ -750,7 +753,7 @@ func TestCheckSourceAdapter(t *testing.T) {
 			Chrome:  config.ChromeRef{DBPath: "/tmp/Cookies"},
 			Browser: config.BrowserRef{Name: "vivaldi"},
 		}
-		c := checkSourceAdapter(cfg, exists, password, decryptOK)
+		c := checkSourceAdapter(cfg, exists, password, decryptOK, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -1118,7 +1121,7 @@ func TestCheckLiveCDPEndpoint(t *testing.T) {
 // TestCheckDaemonBinaryPath covers the daemon binary path mismatch check.
 func TestCheckDaemonBinaryPath(t *testing.T) {
 	t.Run("no configs is OK", func(t *testing.T) {
-		c := checkDaemonBinaryPath(nil, nil)
+		c, _ := checkDaemonBinaryPath(nil, nil)
 		if c.Severity != SeverityOK {
 			t.Fatalf("got %q, want OK", c.Severity)
 		}
@@ -1128,7 +1131,7 @@ func TestCheckDaemonBinaryPath(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		srcCfg := &config.SourceConfig{}
 		sinkCfg := &config.SinkConfig{}
-		c := checkDaemonBinaryPath(srcCfg, sinkCfg)
+		c, _ := checkDaemonBinaryPath(srcCfg, sinkCfg)
 		// On Linux, this will be OK because we skip LaunchAgent checks.
 		// On macOS without plist files, it's also OK because extractLaunchAgentBinaryPath
 		// returns empty string when the file doesn't exist.
@@ -1178,7 +1181,7 @@ func TestCheckSourceAdapterGecko(t *testing.T) {
 			{".example.org", "b", "2", futureMS()},
 		})
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: path}, Browser: config.BrowserRef{Name: "zen"}}
-		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt)
+		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt, nil)
 		if c.Severity != SeverityOK {
 			t.Fatalf("got %q (%q), want OK", c.Severity, c.Detail)
 		}
@@ -1190,7 +1193,7 @@ func TestCheckSourceAdapterGecko(t *testing.T) {
 	t.Run("missing cookies.sqlite names the path", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "Profiles", "x.default", "cookies.sqlite")
 		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: path}, Browser: config.BrowserRef{Name: "firefox"}}
-		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt)
+		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt, nil)
 		if c.Severity != SeverityFail {
 			t.Fatalf("got %q (%q), want FAIL", c.Severity, c.Detail)
 		}
@@ -1198,4 +1201,145 @@ func TestCheckSourceAdapterGecko(t *testing.T) {
 			t.Errorf("detail should name %s: %q", path, c.Detail)
 		}
 	})
+}
+
+// On macOS, a TCC denial reading the browser profile is the terminal's limit,
+// not a FAIL.
+func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
+	password := func(chrome.Browser) (string, error) { return "safe-storage-password", nil }
+	decryptOK := func(string, []byte) error { return nil }
+	eperm := func(string) error {
+		return &os.PathError{Op: "stat", Path: "/tmp/Cookies", Err: syscall.EPERM}
+	}
+	cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: "/tmp/Cookies"}}
+	fresh := &state.SourceState{LastPush: time.Now().Add(-2 * time.Minute)}
+
+	setMac := func(t *testing.T, mac bool) {
+		old := doctorOnMacOS
+		doctorOnMacOS = func() bool { return mac }
+		t.Cleanup(func() { doctorOnMacOS = old })
+	}
+
+	t.Run("EPERM with a fresh push is INFO", func(t *testing.T) {
+		setMac(t, true)
+		c := checkSourceAdapter(cfg, eperm, password, decryptOK, fresh)
+		if c.Severity != SeverityInfo {
+			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
+		}
+		if !strings.Contains(c.Detail, "macOS privacy rules or a sandbox") || !strings.Contains(c.Detail, "pushed 2m0s ago") {
+			t.Errorf("detail should be neutral and cite the push: %q", c.Detail)
+		}
+		if strings.Contains(c.Detail, "not agentcookie") || strings.Contains(c.Detail, "macOS blocks this terminal") {
+			t.Errorf("detail should not blame macOS or the terminal: %q", c.Detail)
+		}
+		if !strings.Contains(c.Remediation, "Full Disk Access") || !strings.Contains(c.Remediation, "optional") {
+			t.Errorf("remediation should name optional Full Disk Access: %q", c.Remediation)
+		}
+	})
+
+	t.Run("EPERM with no state is WARN", func(t *testing.T) {
+		setMac(t, true)
+		c := checkSourceAdapter(cfg, eperm, password, decryptOK, nil)
+		if c.Severity != SeverityWarn {
+			t.Fatalf("got %q, want WARN", c.Severity)
+		}
+		if !strings.Contains(c.Detail, "macOS privacy rules or a sandbox") || strings.Contains(c.Detail, "macOS blocks this terminal") {
+			t.Errorf("WARN detail should be neutral: %q", c.Detail)
+		}
+		if !strings.Contains(c.Remediation, "sandbox") {
+			t.Errorf("remediation should cover the sandbox case: %q", c.Remediation)
+		}
+	})
+
+	t.Run("EPERM with a stale push is WARN", func(t *testing.T) {
+		setMac(t, true)
+		stale := &state.SourceState{LastPush: time.Now().Add(-48 * time.Hour)}
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, stale); c.Severity != SeverityWarn {
+			t.Fatalf("got %q, want WARN", c.Severity)
+		}
+	})
+
+	t.Run("EPERM while the daemon is failing is WARN", func(t *testing.T) {
+		setMac(t, true)
+		failing := &state.SourceState{LastPush: time.Now().Add(-time.Minute), TotalFailures: 3}
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, failing); c.Severity != SeverityWarn {
+			t.Fatalf("got %q, want WARN", c.Severity)
+		}
+	})
+
+	t.Run("ENOENT keeps FAIL", func(t *testing.T) {
+		setMac(t, true)
+		c := checkSourceAdapter(cfg, func(string) error { return os.ErrNotExist }, password, decryptOK, fresh)
+		if c.Severity != SeverityFail {
+			t.Fatalf("got %q, want FAIL", c.Severity)
+		}
+	})
+
+	t.Run("EPERM during decrypt smoke is not FAIL", func(t *testing.T) {
+		setMac(t, true)
+		denied := func(string, []byte) error { return fmt.Errorf("open cookies: %w", fs.ErrPermission) }
+		c := checkSourceAdapter(cfg, func(string) error { return nil }, password, denied, fresh)
+		if c.Severity != SeverityInfo {
+			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
+		}
+	})
+
+	t.Run("Linux is unchanged", func(t *testing.T) {
+		setMac(t, false)
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, fresh); c.Severity != SeverityFail {
+			t.Fatalf("got %q, want FAIL", c.Severity)
+		}
+	})
+
+	t.Run("gecko EPERM is INFO", func(t *testing.T) {
+		setMac(t, true)
+		gcfg := &config.SourceConfig{
+			Chrome:  config.ChromeRef{DBPath: "/tmp/cookies.sqlite"},
+			Browser: config.BrowserRef{Name: "firefox"},
+		}
+		if c := checkSourceAdapter(gcfg, eperm, password, decryptOK, fresh); c.Severity != SeverityInfo {
+			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
+		}
+	})
+}
+
+// The production decrypt probe goes through SQLite, whose open error does not
+// unwrap to the errno; the probe must still report fs.ErrPermission.
+func TestSourceAdapterDecryptSmoke_PermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	path := filepath.Join(t.TempDir(), "Cookies")
+	if err := os.WriteFile(path, []byte("x"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourceAdapterDecryptSmoke(path, nil); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("want fs.ErrPermission, got %v", err)
+	}
+}
+
+func TestDeferDaemonBinaryPath(t *testing.T) {
+	warn := Check{Name: "Daemon binary path", Severity: SeverityWarn, Detail: "orig detail", Remediation: "orig fix"}
+	named := map[string]bool{"/a/agentcookie": true, "/b/agentcookie": true}
+	got := deferDaemonBinaryPath(warn, named, []string{"/a/agentcookie"})
+	if got.Severity != SeverityInfo || !strings.HasPrefix(got.Detail, "same cause as Binary install") || !strings.Contains(got.Detail, "orig detail") || got.Remediation != "" {
+		t.Errorf("WARN+named should become INFO: %+v", got)
+	}
+	if got := deferDaemonBinaryPath(warn, named, []string{"/a/agentcookie", "/b/agentcookie"}); got.Severity != SeverityInfo {
+		t.Errorf("all mismatched daemons named should defer: %+v", got)
+	}
+	if got := deferDaemonBinaryPath(warn, nil, []string{"/a/agentcookie"}); got != warn {
+		t.Errorf("WARN without a named daemon must be unchanged: %+v", got)
+	}
+	// Source and sink daemons with different binaries: Binary install names
+	// only the sink's, so the source daemon's own problem must keep its WARN.
+	if got := deferDaemonBinaryPath(warn, map[string]bool{"/b/agentcookie": true}, []string{"/a/agentcookie", "/b/agentcookie"}); got != warn {
+		t.Errorf("an unnamed mismatched daemon must keep the WARN: %+v", got)
+	}
+	for _, sev := range []Severity{SeverityOK, SeveritySkipped} {
+		ok := Check{Name: "Daemon binary path", Severity: sev, Detail: "x"}
+		if got := deferDaemonBinaryPath(ok, named, []string{"/a/agentcookie"}); got != ok {
+			t.Errorf("%s must be unchanged: %+v", sev, got)
+		}
+	}
 }
