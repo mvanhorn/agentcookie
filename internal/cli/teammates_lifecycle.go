@@ -28,7 +28,7 @@ var (
 	// teammateApprovalPoll is how often CLI approvals are picked up.
 	teammateApprovalPoll = 3 * time.Second
 	// laptopDNSNameFunc discovers this laptop's MagicDNS name.
-	laptopDNSNameFunc = discoverLaptopDNSName
+	laptopDNSNameFunc = tsclient.SelfDNSName
 	// approvalDialogFunc shows the owner's approval dialog.
 	approvalDialogFunc = notify.AskApproval
 	// ownerNoticeFunc posts a plain notification to the owner.
@@ -592,22 +592,6 @@ func (l *teammateLifecycle) laptopName(ctx context.Context) (string, error) {
 		return name, nil
 	}
 	return "", errors.New("this laptop's MagicDNS name is unknown (is Tailscale up?)")
-}
-
-// discoverLaptopDNSName asks Tailscale for this machine's MagicDNS name.
-func discoverLaptopDNSName(ctx context.Context) (string, error) {
-	cli, err := tsclient.FindCLI()
-	if err != nil {
-		return "", err
-	}
-	st, err := tsclient.Get(ctx, cli)
-	if err != nil {
-		return "", err
-	}
-	if st.Self == nil || st.Self.DNSName == "" {
-		return "", errors.New("tailscale status has no MagicDNS name for this machine")
-	}
-	return strings.TrimSuffix(st.Self.DNSName, "."), nil
 }
 
 // processApprovals applies approvals queued by `agentcookie teammates
