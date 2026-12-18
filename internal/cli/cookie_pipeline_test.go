@@ -157,3 +157,37 @@ func TestSourceCookieKeySkipsKeychainForGecko(t *testing.T) {
 		}
 	})
 }
+
+// A blocklist for google.com and %.google.com does not match the copies of
+// the Google session on youtube.com, so filterCookies must still drop them.
+func TestFilterCookiesDropsYouTubeGoogleSessionUnderGoogleBlocklist(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	exp := now.Add(8760*time.Hour).UnixMicro() + 11644473600*1_000_000
+	mk := func(host, name string) chrome.Cookie {
+		return chrome.Cookie{HostKey: host, Name: name, IsSecure: 1, HasExpires: 1, IsPersistent: 1, ExpiresUTC: exp}
+	}
+	bl := &config.Blocklist{Domains: []config.BlocklistEntry{
+		{Pattern: "google.com"}, {Pattern: "%.google.com"},
+	}}
+	all := []chrome.Cookie{
+		mk(".youtube.com", "__Secure-3PSID"),
+		mk(".youtube.com", "PREF"),
+		mk(".chatgpt.com", "__cflb"),
+	}
+
+	got, st := filterCookies(all, bl, false, now)
+
+	names := map[string]bool{}
+	for _, c := range got {
+		names[c.Name] = true
+	}
+	if names["__Secure-3PSID"] {
+		t.Fatalf("youtube.com Google session cookie was shipped: %v", got)
+	}
+	if !names["PREF"] || !names["__cflb"] {
+		t.Fatalf("unrelated cookies must still ship, got %v", got)
+	}
+	if st.dbsc.skipped != 1 {
+		t.Fatalf("dbsc.skipped = %d, want 1", st.dbsc.skipped)
+	}
+}

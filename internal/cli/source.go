@@ -637,16 +637,7 @@ func pushOnce(
 	// `agentcookie doctor` (source-state.json) and the JSON result map; the
 	// per-push human summary below carries a concise count.
 	if verbose {
-		if n := dbsc.warned + dbsc.skipped; n > 0 {
-			verb := "shipping with a warning"
-			if skipDBSC {
-				verb = "skipping"
-			}
-			fmt.Fprintf(os.Stderr, "agentcookie source: %d cookie(s) look device-bound (DBSC); %s. These likely will not work on the sink. See README: DBSC.\n", n, verb)
-			for _, r := range dbsc.sample {
-				fmt.Fprintf(os.Stderr, "  - %s\n", r)
-			}
-		}
+		writeDBSCVerboseSummary(os.Stderr, dbsc)
 	}
 
 	// v0.14: combined v1 bus + v2 discovery. LoadPayloadWithDiscovery
@@ -1017,6 +1008,24 @@ func dbscNote(d dbscSummary) string {
 		return ""
 	}
 	return fmt.Sprintf(" (%d DBSC-suspect: %d warned, %d skipped)", d.warned+d.skipped, d.warned, d.skipped)
+}
+
+func writeDBSCVerboseSummary(w io.Writer, dbsc dbscSummary) {
+	n := dbsc.warned + dbsc.skipped
+	if n == 0 {
+		return
+	}
+	switch {
+	case dbsc.skipped == 0:
+		fmt.Fprintf(w, "agentcookie source: %d cookie(s) look device-bound (DBSC); shipping with a warning. These likely will not work on the sink. See README: DBSC.\n", n)
+	case dbsc.warned == 0:
+		fmt.Fprintf(w, "agentcookie source: %d cookie(s) look device-bound (DBSC); skipping. These likely will not work on the sink. See README: DBSC.\n", n)
+	default:
+		fmt.Fprintf(w, "agentcookie source: %d cookie(s) look device-bound (DBSC)%s. These likely will not work on the sink. See README: DBSC.\n", n, dbscNote(dbsc))
+	}
+	for _, r := range dbsc.sample {
+		fmt.Fprintf(w, "  - %s\n", r)
+	}
 }
 
 // dbscSampleReasons returns up to three reason strings (warns first, then
