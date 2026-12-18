@@ -596,17 +596,17 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	if onPath := agentcookiesOnPath(pathDirs); len(onPath) > 0 {
 		pathCopy = onPath[0]
 	}
-	remediation := "choose the build to keep, then reinstall it to a single location (re-run `agentcookie wizard install` from it with the same flags you used before (a sink also needs its --code and --pair-url)) so status/doctor reflect the running daemon"
+	remediation := "choose which build to keep, then install it to a single location (re-run `agentcookie wizard install` from that binary without --force, or re-run install-beta.sh from that release; only generate a fresh pairing code on the source if you also need to re-pair) so status/doctor reflect the running daemon"
 	if hasOther && len(namedDaemons) > 0 {
 		running := slices.Sorted(maps.Keys(namedDaemons))
-		remediation = fmt.Sprintf("the daemon runs %s; choose the build to keep, then either re-run `agentcookie wizard install` from it with the same flags you used before (a sink also needs its --code and --pair-url) (the daemon switches to it) or, if you keep the daemon's build, remove the other copies yourself", strings.Join(running, ", "))
-		if dir := daemonDirOffPath(daemons, pathDirs); dir != "" {
+		remediation = fmt.Sprintf("the daemon runs %s; choose which build to keep, then either keep the daemon's build or switch the daemon by re-running `agentcookie wizard install` from your chosen binary without --force (or re-run install-beta.sh from that release); only generate a fresh pairing code on the source if you also need to re-pair", strings.Join(running, ", "))
+		if dir := daemonDirOffPath(namedDaemons, pathDirs); dir != "" {
 			remediation = fmt.Sprintf("the daemon's directory is not on PATH: export PATH=\"%s:$PATH\" (add it to your shell profile), then %s", dir, remediation)
 		}
 	} else if selfNotInstalled != "" {
 		installed := pathCopy
-		if len(daemons) > 0 {
-			installed = slices.Sorted(maps.Keys(daemons))[0]
+		if len(namedDaemons) > 0 {
+			installed = slices.Sorted(maps.Keys(namedDaemons))[0]
 		}
 		if installed != "" {
 			installed = " (" + installed + ")"
@@ -614,7 +614,7 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 		remediation = fmt.Sprintf("this doctor is a build that is not installed; run the installed agentcookie%s for an accurate report, or reinstall from this build", installed)
 	}
 	detail := fmt.Sprintf("%d agentcookie binaries differ: %s", len(infos), strings.Join(paths, ", "))
-	if _, pathIsDaemon := daemons[pathCopy]; pathCopy != "" && len(daemons) > 0 && !pathIsDaemon {
+	if pathCopy != "" && len(namedDaemons) > 0 && !namedDaemons[pathCopy] {
 		detail = fmt.Sprintf("%d agentcookie binaries differ; the one on PATH may not be the one your daemon runs: %s", len(infos), strings.Join(paths, ", "))
 	}
 	return Check{
@@ -625,17 +625,17 @@ func binaryInstallEval(candidates []string, daemons map[string][]string, pathDir
 	}, namedDaemons
 }
 
-// daemonDirOffPath returns the directory of the first daemon binary that no
-// `agentcookie` on pathDirs resolves to, or "". Comparing resolved binaries,
-// not directory strings, keeps a Homebrew-style symlink on PATH (whose target
-// lives in a Cellar directory) from being reported as missing. A nil pathDirs
-// (PATH unknown) reports nothing.
-func daemonDirOffPath(daemons map[string][]string, pathDirs []string) string {
+// daemonDirOffPath returns the directory of the first verified daemon binary
+// that no executable `agentcookie` on pathDirs resolves to, or "". Comparing
+// resolved binaries, not directory strings, keeps a Homebrew-style symlink on
+// PATH (whose target lives in a Cellar directory) from being reported as
+// missing. A nil pathDirs (PATH unknown) reports nothing.
+func daemonDirOffPath(namedDaemons map[string]bool, pathDirs []string) string {
 	if pathDirs == nil {
 		return ""
 	}
 	onPath := agentcookiesOnPath(pathDirs)
-	for _, p := range slices.Sorted(maps.Keys(daemons)) {
+	for _, p := range slices.Sorted(maps.Keys(namedDaemons)) {
 		if !slices.Contains(onPath, p) {
 			return filepath.Dir(p)
 		}
@@ -643,14 +643,24 @@ func daemonDirOffPath(daemons map[string][]string, pathDirs []string) string {
 	return ""
 }
 
-// agentcookiesOnPath returns the symlink-resolved agentcookie in each of
-// pathDirs that has one, in PATH order.
+// agentcookiesOnPath returns the symlink-resolved executable agentcookie
+// binary in each of pathDirs that has one, in PATH order. Directories and
+// non-executable files named "agentcookie" are ignored.
 func agentcookiesOnPath(pathDirs []string) []string {
 	var out []string
 	for _, d := range pathDirs {
-		if rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie")); err == nil {
-			out = append(out, rp)
+		if d == "" {
+			continue
 		}
+		rp, err := filepath.EvalSymlinks(filepath.Join(d, "agentcookie"))
+		if err != nil {
+			continue
+		}
+		fi, err := os.Stat(rp)
+		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		out = append(out, rp)
 	}
 	return out
 }
@@ -1047,7 +1057,7 @@ func checkGeckoSourceAdapter(srcCfg *config.SourceConfig, cookiesExists func(pat
 	}
 	cookies, err := gecko.ReadCookies(path, time.Now())
 	if err != nil {
-		if isTCCDenial(err) {
+		if isGeckoProfileTCCDenial(err, path) {
 			return permissionDeniedCheck(path, srcState)
 		}
 		return Check{
@@ -1074,20 +1084,38 @@ func isTCCDenial(err error) bool {
 	return doctorOnMacOS() && errors.Is(err, fs.ErrPermission)
 }
 
+// isGeckoProfileTCCDenial reports whether err from gecko.ReadCookies is a
+// permission denial on the source browser profile itself rather than a
+// permission failure creating or writing the temporary snapshot directory.
+func isGeckoProfileTCCDenial(err error, profilePath string) bool {
+	if !isTCCDenial(err) {
+		return false
+	}
+	pe, ok := errors.AsType[*os.PathError](err)
+	if !ok {
+		return false
+	}
+	clean := filepath.Clean(profilePath)
+	errPath := filepath.Clean(pe.Path)
+	return errPath == clean || errPath == clean+"-wal" || errPath == filepath.Dir(clean)
+}
+
 // permissionDeniedCheck reports the Source adapter line for a permission
 // denial (macOS privacy rules or a sandbox) on path. The daemon runs as a
 // signed app with its own grant, so a terminal that is denied is INFO while
-// the daemon's state shows a recent push with no failures, and WARN when the
-// daemon has not pushed lately or is failing too. Never FAIL.
+// the daemon's state shows a recent non-future push with no active failures
+// (including a daemon that recovered with a push newer than its last error),
+// and WARN otherwise. Never FAIL.
 func permissionDeniedCheck(path string, st *state.SourceState) Check {
 	remediation := "optional: on macOS, grant this terminal Full Disk Access in System Settings > Privacy & Security; inside a sandbox, run doctor outside it"
 	if st != nil && !st.LastPush.IsZero() {
-		age := time.Since(st.LastPush).Round(time.Second)
-		if age <= 24*time.Hour && st.TotalFailures == 0 && failingSinkLabels(st) == "" {
+		rawAge := time.Since(st.LastPush)
+		recovered := st.TotalFailures == 0 || (!st.LastErrorAt.IsZero() && st.LastPush.After(st.LastErrorAt))
+		if rawAge >= 0 && rawAge <= 24*time.Hour && recovered && failingSinkLabels(st) == "" {
 			return Check{
 				Name:        "Source adapter",
 				Severity:    SeverityInfo,
-				Detail:      fmt.Sprintf("the OS denied this process (macOS privacy rules or a sandbox) from reading %s; the daemon pushed %s ago", path, age),
+				Detail:      fmt.Sprintf("the OS denied this process (macOS privacy rules or a sandbox) from reading %s; the daemon pushed %s ago", path, rawAge.Round(time.Second)),
 				Remediation: remediation,
 			}
 		}

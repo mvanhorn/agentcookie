@@ -1267,6 +1267,40 @@ func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
 		}
 	})
 
+	t.Run("EPERM after the daemon recovered from an older error is INFO", func(t *testing.T) {
+		setMac(t, true)
+		recovered := &state.SourceState{
+			LastPush:      time.Now().Add(-time.Minute),
+			TotalFailures: 2,
+			LastErrorAt:   time.Now().Add(-10 * time.Minute),
+		}
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, recovered); c.Severity != SeverityInfo {
+			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
+		}
+	})
+
+	t.Run("EPERM with an error newer than LastPush is WARN", func(t *testing.T) {
+		setMac(t, true)
+		unrecovered := &state.SourceState{
+			LastPush:      time.Now().Add(-2 * time.Minute),
+			TotalFailures: 2,
+			LastErrorAt:   time.Now().Add(-30 * time.Second),
+		}
+		if c := checkSourceAdapter(cfg, eperm, password, decryptOK, unrecovered); c.Severity != SeverityWarn {
+			t.Fatalf("got %q (%q), want WARN", c.Severity, c.Detail)
+		}
+	})
+
+	t.Run("EPERM with a future LastPush is WARN", func(t *testing.T) {
+		setMac(t, true)
+		for _, offset := range []time.Duration{time.Hour, 300 * time.Millisecond} {
+			future := &state.SourceState{LastPush: time.Now().Add(offset)}
+			if c := checkSourceAdapter(cfg, eperm, password, decryptOK, future); c.Severity != SeverityWarn {
+				t.Fatalf("offset %s: got %q (%q), want WARN", offset, c.Severity, c.Detail)
+			}
+		}
+	})
+
 	t.Run("ENOENT keeps FAIL", func(t *testing.T) {
 		setMac(t, true)
 		c := checkSourceAdapter(cfg, func(string) error { return os.ErrNotExist }, password, decryptOK, fresh)
@@ -1299,6 +1333,59 @@ func TestCheckSourceAdapter_PermissionDenied(t *testing.T) {
 		}
 		if c := checkSourceAdapter(gcfg, eperm, password, decryptOK, fresh); c.Severity != SeverityInfo {
 			t.Fatalf("got %q (%q), want INFO", c.Severity, c.Detail)
+		}
+	})
+}
+
+func TestCheckSourceAdapterGecko_PermissionSourceDistinction(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	old := doctorOnMacOS
+	doctorOnMacOS = func() bool { return true }
+	t.Cleanup(func() { doctorOnMacOS = old })
+
+	noKeychain := func(chrome.Browser) (string, error) {
+		return "", errors.New("a Gecko source must not read the Keychain")
+	}
+	noDecrypt := func(string, []byte) error {
+		return errors.New("a Gecko source has nothing to decrypt")
+	}
+	fresh := &state.SourceState{LastPush: time.Now().Add(-2 * time.Minute)}
+
+	t.Run("unwritable TMPDIR stays FAIL", func(t *testing.T) {
+		home := t.TempDir()
+		path := writeGeckoProfile(t, home, "firefox", []geckoTestCookie{
+			{".example.com", "a", "1", futureMS()},
+		})
+		badTmp := filepath.Join(t.TempDir(), "ro-tmp")
+		if err := os.MkdirAll(badTmp, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(badTmp, 0o700) })
+		t.Setenv("TMPDIR", badTmp)
+
+		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: path}, Browser: config.BrowserRef{Name: "firefox"}}
+		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt, fresh)
+		if c.Severity != SeverityFail {
+			t.Fatalf("unwritable TMPDIR must stay FAIL, got %q (%q)", c.Severity, c.Detail)
+		}
+	})
+
+	t.Run("unreadable source cookies.sqlite reports INFO", func(t *testing.T) {
+		home := t.TempDir()
+		path := writeGeckoProfile(t, home, "firefox", []geckoTestCookie{
+			{".example.com", "a", "1", futureMS()},
+		})
+		if err := os.Chmod(path, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+		cfg := &config.SourceConfig{Chrome: config.ChromeRef{DBPath: path}, Browser: config.BrowserRef{Name: "firefox"}}
+		c := checkSourceAdapter(cfg, nil, noKeychain, noDecrypt, fresh)
+		if c.Severity != SeverityInfo {
+			t.Fatalf("unreadable source cookies.sqlite should report INFO, got %q (%q)", c.Severity, c.Detail)
 		}
 	})
 }

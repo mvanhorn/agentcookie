@@ -61,21 +61,23 @@ func TestBinaryInstall_IdenticalOK(t *testing.T) {
 }
 
 // assertChoiceOnly checks the remediation never recommends deleting anything
-// and instead names the daemon's copy and asks the user to choose.
+// or blindly re-running old flags, and instead names the daemon's copy and
+// asks the user to choose.
 func assertChoiceOnly(t *testing.T, c Check, daemon string) {
 	t.Helper()
 	if c.Severity != SeverityWarn {
 		t.Fatalf("got %s: %s", c.Severity, c.Detail)
 	}
 	low := strings.ToLower(strings.ReplaceAll(c.Remediation, daemon, ""))
-	for _, bad := range []string{"rm ", "delete", "stale"} {
+	for _, bad := range []string{"rm ", "delete", "remove", "stale", "same flags you used before"} {
 		if strings.Contains(low, bad) {
-			t.Errorf("remediation must not recommend deleting (%q): %q", bad, c.Remediation)
+			t.Errorf("remediation must not recommend deleting or blind flag reuse (%q): %q", bad, c.Remediation)
 		}
 	}
 	if !strings.Contains(c.Remediation, daemon) || !strings.Contains(c.Remediation, "choose") ||
-		!strings.Contains(c.Remediation, "wizard install") {
-		t.Errorf("remediation should name the daemon copy and ask the user to choose: %q", c.Remediation)
+		!strings.Contains(c.Remediation, "wizard install") || !strings.Contains(c.Remediation, "without --force") ||
+		!strings.Contains(c.Remediation, "fresh pairing code") {
+		t.Errorf("remediation should name the daemon copy, ask the user to choose, avoid --force, and separate re-pairing: %q", c.Remediation)
 	}
 }
 
@@ -309,10 +311,87 @@ func TestBinaryInstall_NoDaemonKnownFallbackIsNonDestructive(t *testing.T) {
 		t.Fatalf("got %s: %s", c.Severity, c.Detail)
 	}
 	low := strings.ToLower(c.Remediation)
-	if strings.Contains(low, "rm ") || strings.Contains(low, "delete") {
-		t.Errorf("fallback remediation must not recommend deleting: %q", c.Remediation)
+	for _, bad := range []string{"rm ", "delete", "remove", "same flags you used before"} {
+		if strings.Contains(low, bad) {
+			t.Errorf("fallback remediation must not recommend deleting or blind flag reuse (%q): %q", bad, c.Remediation)
+		}
 	}
-	if !strings.Contains(c.Remediation, "same flags you used before (a sink also needs its --code and --pair-url)") {
-		t.Errorf("remediation should mention the flags to reuse: %q", c.Remediation)
+	if !strings.Contains(c.Remediation, "without --force") || !strings.Contains(c.Remediation, "fresh pairing code") {
+		t.Errorf("remediation should warn against --force and separate re-pairing: %q", c.Remediation)
+	}
+}
+
+func TestBinaryInstall_IgnoresMissingDaemonBinary(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := writeBin(t, filepath.Join(dir, "bin", "agentcookie"), "fresh-build-ccccc")
+	other := writeBin(t, filepath.Join(dir, "go", "bin", "agentcookie"), "other-build-aaaa")
+	scratch := writeBin(t, filepath.Join(dir, "tmp", "agentcookie-test"), "scratch-build-zz")
+	goneSink := filepath.Join(dir, "gone", "agentcookie")
+
+	t.Run("missing daemon does not emit export PATH or PATH-mismatch warning", func(t *testing.T) {
+		daemons := map[string][]string{src: {"source"}, goneSink: {"sink"}}
+		c, named := binaryInstallEval([]string{other, src, goneSink}, daemons, []string{filepath.Dir(src)}, "")
+		assertChoiceOnly(t, c, src)
+		if strings.Contains(c.Remediation, "export PATH") || strings.Contains(c.Remediation, goneSink) {
+			t.Errorf("missing daemon must not trigger export PATH or be named: %q", c.Remediation)
+		}
+		if strings.Contains(c.Detail, "on PATH may not be") {
+			t.Errorf("PATH matches verified daemon binary, must not warn: %q", c.Detail)
+		}
+		if !named[src] || named[goneSink] {
+			t.Errorf("named daemons should contain only verified binaries, got %v", named)
+		}
+	})
+
+	t.Run("scratch build does not suggest running a missing daemon binary", func(t *testing.T) {
+		daemons := map[string][]string{goneSink: {"sink"}}
+		c, named := binaryInstallEval([]string{src, goneSink}, daemons, []string{filepath.Dir(src)}, scratch)
+		if len(named) != 0 {
+			t.Errorf("missing daemon must not be in named: %v", named)
+		}
+		if strings.Contains(c.Remediation, goneSink) {
+			t.Errorf("remediation must not suggest running deleted daemon binary: %q", c.Remediation)
+		}
+		if !strings.Contains(c.Remediation, "run the installed agentcookie ("+src+")") {
+			t.Errorf("remediation should fall back to PATH copy %s: %q", src, c.Remediation)
+		}
+	})
+}
+
+func TestAgentcookiesOnPath_SkipsDirectoriesAndNonExecutables(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirWithSubdir := filepath.Join(dir, "has-dir")
+	if err := os.MkdirAll(filepath.Join(dirWithSubdir, "agentcookie"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirWithNonExec := filepath.Join(dir, "non-exec")
+	if err := os.MkdirAll(dirWithNonExec, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirWithNonExec, "agentcookie"), []byte("not-exec"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	target := writeBin(t, filepath.Join(dir, "cellar", "agentcookie"), "real-bin")
+	dirWithSymlink := filepath.Join(dir, "opt-bin")
+	if err := os.MkdirAll(dirWithSymlink, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(dirWithSymlink, "agentcookie")); err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := filepath.Join(dir, "empty")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := agentcookiesOnPath([]string{"", dirWithSubdir, dirWithNonExec, dirWithSymlink, emptyDir})
+	if len(got) != 1 || got[0] != target {
+		t.Fatalf("got %v, want [%s]", got, target)
 	}
 }
