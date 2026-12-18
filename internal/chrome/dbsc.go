@@ -84,7 +84,7 @@ func isGoogleAccountSessionCookie(c Cookie) bool {
 // isGoogleLoginHost reports whether host is youtube.com, google.<tld> or
 // google.<sld>.<cc> (google.co.uk, google.com.au), or a subdomain of any of them.
 func isGoogleLoginHost(host string) bool {
-	host = strings.ToLower(strings.TrimPrefix(host, "."))
+	host = strings.Trim(strings.ToLower(host), ".")
 	if hostMatchesSuffix(host, []string{"youtube.com"}) {
 		return true
 	}
@@ -94,11 +94,16 @@ func isGoogleLoginHost(host string) bool {
 			continue
 		}
 		rest := len(labels) - i - 1
-		if rest == 1 || (rest == 2 && (labels[i+1] == "co" || labels[i+1] == "com")) {
+		if (rest == 1 && labels[i+1] != "") || (rest == 2 && (labels[i+1] == "co" || labels[i+1] == "com") && isCountryCode(labels[i+2])) {
 			return true
 		}
 	}
 	return false
+}
+
+// isCountryCode reports whether s is a two-letter ASCII country code (e.g. uk, au, jp).
+func isCountryCode(s string) bool {
+	return len(s) == 2 && s[0] >= 'a' && s[0] <= 'z' && s[1] >= 'a' && s[1] <= 'z'
 }
 
 // DBSCDecision is the routing verdict for one cookie under the heuristic.

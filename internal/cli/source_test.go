@@ -1808,3 +1808,83 @@ domains:
 		t.Errorf("Gecko push carried storage tarballs (ls=%d idb=%d bytes)", len(env.LocalStorageTarball), len(env.IndexedDBTarball))
 	}
 }
+
+func TestWriteDBSCVerboseSummary(t *testing.T) {
+	t.Run("skipped only never claims shipping with a warning", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeDBSCVerboseSummary(&buf, dbscSummary{
+			skipped: 2,
+			sample:  []string{`Google account session cookie "SID" on ".youtube.com" is never copied`},
+		})
+		got := buf.String()
+		if !strings.Contains(got, "2 cookie(s) look device-bound (DBSC); skipping.") {
+			t.Fatalf("unexpected skipped-only summary: %q", got)
+		}
+		if strings.Contains(got, "shipping with a warning") {
+			t.Fatalf("skipped-only summary must not claim shipping: %q", got)
+		}
+	})
+
+	t.Run("warned only reports shipping with a warning", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeDBSCVerboseSummary(&buf, dbscSummary{warned: 1, sample: []string{"short-lived"}})
+		got := buf.String()
+		if !strings.Contains(got, "1 cookie(s) look device-bound (DBSC); shipping with a warning.") {
+			t.Fatalf("unexpected warned-only summary: %q", got)
+		}
+	})
+
+	t.Run("mixed warned and skipped reports both counts", func(t *testing.T) {
+		var buf bytes.Buffer
+		writeDBSCVerboseSummary(&buf, dbscSummary{
+			warned:  1,
+			skipped: 2,
+			sample:  []string{"warn reason", "skip reason"},
+		})
+		got := buf.String()
+		if !strings.Contains(got, "3 cookie(s) look device-bound (DBSC) (3 DBSC-suspect: 1 warned, 2 skipped).") {
+			t.Fatalf("unexpected mixed summary: %q", got)
+		}
+		if strings.Contains(got, "shipping with a warning") {
+			t.Fatalf("mixed summary must not claim all cookies were shipped: %q", got)
+		}
+		if !strings.Contains(got, "warn reason") || !strings.Contains(got, "skip reason") {
+			t.Fatalf("mixed summary missing sample reasons: %q", got)
+		}
+	})
+}
+
+func TestSourcePushVerboseMixedDBSCOutput(t *testing.T) {
+	now := time.Now().UTC()
+	expShort := now.Add(5*time.Minute).UnixMicro() + 11644473600*1_000_000
+	expLong := now.Add(8760*time.Hour).UnixMicro() + 11644473600*1_000_000
+	fx := newSourcePushFixture(t, []chrome.Cookie{
+		{HostKey: ".youtube.com", Name: "__Secure-3PSID", Value: "secret", Path: "/", IsSecure: 1, HasExpires: 1, IsPersistent: 1, ExpiresUTC: expLong},
+		{HostKey: ".example.com", Name: "short", Value: "tok", Path: "/", IsSecure: 1, HasExpires: 1, IsPersistent: 1, ExpiresUTC: expShort},
+		{HostKey: ".allowed.com", Name: "ok", Value: "1", Path: "/", IsSecure: 1, HasExpires: 1, IsPersistent: 1, ExpiresUTC: expLong},
+	})
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	t.Cleanup(func() { os.Stderr = origStderr })
+
+	_, pushErr := pushWithFreshBlocklist(context.Background(), fx.cfg, fx.key, true, true, false, fx.srcState, nil)
+	_ = w.Close()
+	os.Stderr = origStderr
+	outBytes, _ := io.ReadAll(r)
+	_ = r.Close()
+	if pushErr != nil {
+		t.Fatalf("verbose dry-run push: %v", pushErr)
+	}
+	out := string(outBytes)
+	if !strings.Contains(out, "(2 DBSC-suspect: 1 warned, 1 skipped)") {
+		t.Fatalf("expected mixed DBSC summary on stderr, got:\n%s", out)
+	}
+	if strings.Contains(out, "shipping with a warning") {
+		t.Fatalf("stderr must not claim skipped Google session cookie is shipping with a warning:\n%s", out)
+	}
+}

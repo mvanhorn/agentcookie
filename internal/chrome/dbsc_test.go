@@ -208,6 +208,24 @@ func TestClassifyDBSC(t *testing.T) {
 			want:     DBSCSkip,
 			reasonIs: "Google account session",
 		},
+		{
+			name:     "Google country domain with trailing dot is still never shipped",
+			cookie:   longLived(".google.de.", "SID", 1, now),
+			want:     DBSCSkip,
+			reasonIs: "Google account session",
+		},
+		{
+			name:     "SID on non-ccTLD google.com.<label> host ships clean",
+			cookie:   longLived("google.com.example", "SID", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
+		{
+			name:     "SID on non-ccTLD google.co.<label> host ships clean",
+			cookie:   longLived("google.co.evil", "SID", 1, now),
+			want:     DBSCShip,
+			reasonIs: "",
+		},
 	}
 
 	for _, tc := range cases {
