@@ -1,0 +1,17 @@
+{
+  "files": [
+    {
+      "path": "docs/protocol.md",
+      "scope": [
+        "internal/transport/**",
+        "internal/pairing/**"
+      ]
+    },
+    {
+      "path": "internal/cli/profile_sync_gate_test.go",
+      "scope": [
+        "internal/cli/profile_sync.go"
+      ]
+    }
+  ]
+}
