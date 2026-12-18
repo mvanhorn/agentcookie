@@ -180,30 +180,40 @@ var ErrAmbiguousPeer = errors.New("tsclient: multiple online peers match hostnam
 // match a name, whether or not they are online.
 var ErrAmbiguousNode = errors.New("tsclient: multiple tailnet nodes match name")
 
+// ErrPeerNoStableID is returned by ResolvePeerNode when the matched peer has
+// no Tailscale StableID, so callers cannot bind or compare node identity safely.
+var ErrPeerNoStableID = errors.New("tsclient: peer has no node StableID")
+
 // matchPeers returns every peer whose HostName, MagicDNS short name or full
 // DNSName equals name (case-insensitive, trailing dot ignored).
 func (s *Status) matchPeers(name string) []*PeerStatus {
 	target := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+	if target == "" {
+		return nil
+	}
 	var matches []*PeerStatus
 	for _, p := range s.Peer {
 		if p == nil {
 			continue
 		}
-		label, _, _ := strings.Cut(p.DNSName, ".")
+		label, _, hasDot := strings.Cut(p.DNSName, ".")
 		full := strings.ToLower(strings.TrimSuffix(p.DNSName, "."))
-		if strings.EqualFold(p.HostName, target) || strings.EqualFold(label, target) || full == target {
+		if (p.HostName != "" && strings.EqualFold(p.HostName, target)) ||
+			(hasDot && label != "" && strings.EqualFold(label, target)) ||
+			(full != "" && full == target) {
 			matches = append(matches, p)
 		}
 	}
 	return matches
 }
 
-// ResolvePeerNode resolves name to exactly one tailnet node, using the same
-// matching as ResolvePeerIP. Zero or several matches return ErrPeerNotFound or
-// ErrAmbiguousNode, the latter listing each candidate's MagicDNS name and OS
-// so the caller can ask for the exact full name. Unlike ResolvePeerIP it does
-// not prefer the online match: HostName is set by the node itself, so a node
-// that renames itself must not win just because the real one looks offline.
+// ResolvePeerNode resolves name to exactly one tailnet node with a non-empty
+// StableID, using the same matching as ResolvePeerIP. Zero or several matches
+// return ErrPeerNotFound or ErrAmbiguousNode, the latter listing each
+// candidate's MagicDNS name (falling back to HostName) and OS when present so
+// the caller can ask for the exact full name. Unlike ResolvePeerIP it does not
+// prefer the online match: HostName is set by the node itself, so a node that
+// renames itself must not win just because the real one looks offline.
 // It never guesses.
 func (s *Status) ResolvePeerNode(name string) (*PeerStatus, error) {
 	if s == nil {
@@ -216,10 +226,20 @@ func (s *Status) ResolvePeerNode(name string) (*PeerStatus, error) {
 	if len(matches) > 1 {
 		cands := make([]string, 0, len(matches))
 		for _, p := range matches {
-			cands = append(cands, fmt.Sprintf("%s (%s)", strings.TrimSuffix(p.DNSName, "."), p.OS))
+			cand := strings.TrimSuffix(p.DNSName, ".")
+			if cand == "" {
+				cand = p.HostName
+			}
+			if p.OS != "" {
+				cand = fmt.Sprintf("%s (%s)", cand, p.OS)
+			}
+			cands = append(cands, cand)
 		}
 		sort.Strings(cands)
 		return nil, fmt.Errorf("%w: %q matches %d nodes: %s; use the exact full MagicDNS name", ErrAmbiguousNode, name, len(matches), strings.Join(cands, ", "))
+	}
+	if matches[0].ID == "" {
+		return nil, fmt.Errorf("%w: %q", ErrPeerNoStableID, name)
 	}
 	return matches[0], nil
 }

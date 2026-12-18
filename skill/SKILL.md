@@ -42,7 +42,7 @@ Confirm before proceeding. If wrong, ask which is which.
 
 ### Step 2: install on the Mac source
 
-Install the binary if missing. Download the release tarball for the platform from https://github.com/mvanhorn/agentcookie/releases/latest, extract it, and on a Mac run its `install-beta.sh` (it verifies the signature and picks the install directory; do not move the binary with `sudo`). Do not assume a path: after installing, `command -v agentcookie` shows where it went. If it is not on `PATH`, add that directory to `PATH` instead of typing the full path in later commands.
+Install the binary if missing. Download the release tarball for the platform from https://github.com/mvanhorn/agentcookie/releases/latest and extract it. On a fresh Mac setup, running the tarball's `install-beta.sh --as source --peer <sink-tailnet-name>` verifies the signature, installs the binary, and runs `agentcookie wizard install` for you (do not move the binary with `sudo`). If `agentcookie` is already installed, run `agentcookie wizard install` directly. Do not assume a path: after installing, `command -v agentcookie` shows where it went. If it is not on `PATH`, add that directory to `PATH` instead of typing the full path in later commands.
 
 Get the exact tailnet name of the other machine from `tailscale status`. If a name matches more than one node, the wizard stops and lists each full MagicDNS name with its OS; rerun with the full name.
 
@@ -200,19 +200,26 @@ In plain language. Example:
 
 ## Flow: Mac source to Mac sink
 
-Install agentcookie on both Macs as in Step 2 (release tarball and `install-beta.sh`), and confirm both are on the tailnet. Take the exact names from `tailscale status`; never guess a name or use a raw IP.
+Confirm both Macs are on the tailnet and take the exact names from `tailscale status`; never guess a name or use a raw IP. On a Mac that does not have `agentcookie` installed yet, download and extract the release tarball from https://github.com/mvanhorn/agentcookie/releases/latest (`install-beta.sh` installs the binary and runs `wizard install` in one step; when `agentcookie` is already installed, run `agentcookie wizard install` directly as below).
 
-1. On the source Mac, list the sinks that are already configured:
+1. On the source Mac, check whether `source.yaml` already has a sink configured:
 
    ```bash
    agentcookie sinks list
    ```
 
-   If the source already has a sink, pass `--add-sink` to the wizard in the next step. To replace a Mac, pair the new one with `--add-sink` first, then remove the old one with `agentcookie sinks remove <old-sink>` (it refuses to remove the only sink). If the wizard says `source.yaml` pairs with a different sink, it gives the same order.
+   - Fresh source (no sinks configured yet): omit `--add-sink`.
+   - Additional sink (source already has a sink): pass `--add-sink`.
+   - Re-pairing an already-paired sink: pass `--repair` (and `--add-sink` if adding/re-keying on a multi-sink source).
+   - Replacing the only sink: pair the new one with `--add-sink` first, then remove the old one with `agentcookie sinks remove <old-sink>` (it refuses to remove the only sink).
 
 2. Run the source wizard (background, or a tool timeout over 10 minutes). If port 9998 is in use, run `launchctl bootout gui/$(id -u)/dev.agentcookie.source` first (stopping it is not enough because KeepAlive restarts it) and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist` afterwards:
 
    ```bash
+   # Fresh source (first sink):
+   agentcookie wizard install --as source --peer <second-mac-tailnet-name>
+
+   # Source that already has a sink (adding a second Mac):
    agentcookie wizard install --as source --add-sink --peer <second-mac-tailnet-name>
    ```
 

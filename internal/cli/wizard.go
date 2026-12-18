@@ -132,15 +132,19 @@ func runWizardInstall(cmd *cobra.Command, args []string) error {
 	if role != "source" && role != "sink" {
 		return fmt.Errorf("--as is required and must be 'source' or 'sink'")
 	}
-	if err := validateWizardFrom(role, wizardFrom, wizardPairURL); err != nil {
+	if err := validateWizardFrom(role, wizardFrom, wizardPairURL, wizardCode); err != nil {
 		return err
 	}
 	if wizardFrom != "" {
-		peer, pairURL, err := resolveSinkFrom(cmd.Context(), wizardFrom)
+		peer, pairURL, fromNodeID, err := resolveSinkFrom(cmd.Context(), wizardFrom)
 		if err != nil {
 			return err
 		}
-		wizardPeer = sinkPeerFor(cmd.Context(), role, wizardPeer, peer, filepath.Join(common.ConfigDir, "sink.yaml"))
+		resolvedPeer, err := sinkPeerFor(cmd.Context(), role, wizardPeer, peer, fromNodeID, filepath.Join(common.ConfigDir, "sink.yaml"))
+		if err != nil {
+			return err
+		}
+		wizardPeer = resolvedPeer
 		wizardPairURL = pairURL
 	}
 	if wizardPeer == "" {
@@ -205,6 +209,25 @@ func wizardInstallSource(ctx context.Context, binPath, logDir string) error {
 	if err := guardConfigPeerMismatch("source", filepath.Join(common.ConfigDir, "source.yaml"), wizardPeer); err != nil {
 		return err
 	}
+
+	// Check existing keystore before touching config: when pairing will run,
+	// resolve --peer on the tailnet up front so an unknown, ambiguous or
+	// unqueryable peer fails before writing source.yaml or blocklist.yaml.
+	keyPath, _ := keystore.Path(common.ConfigDir, wizardPeer)
+	keyExists := fileExists(keyPath)
+	checkedNodeID := ""
+	if !keyExists || wizardRepair {
+		st, err := tsclient.CurrentStatus(ctx)
+		if err != nil {
+			return fmt.Errorf("resolve --peer %q on the tailnet: %w", wizardPeer, err)
+		}
+		node, err := st.ResolvePeerNode(wizardPeer)
+		if err != nil {
+			return fmt.Errorf("resolve --peer %q on the tailnet: %w", wizardPeer, err)
+		}
+		checkedNodeID = node.ID
+	}
+
 	if err := writeYAMLIfMissing(
 		filepath.Join(common.ConfigDir, "source.yaml"),
 		renderSourceYAML(wizardPeer, wizardSinkURL),
@@ -221,8 +244,6 @@ func wizardInstallSource(ctx context.Context, binPath, logDir string) error {
 	}
 
 	// Step 2: check existing keystore. If present and !repair, skip pairing.
-	keyPath, _ := keystore.Path(common.ConfigDir, wizardPeer)
-	keyExists := fileExists(keyPath)
 	if keyExists && !wizardRepair {
 		fmt.Fprintf(os.Stderr, "agentcookie wizard: existing paired key for %q found; skipping pairing (use --repair to force)\n", wizardPeer)
 	} else {
@@ -243,7 +264,7 @@ func wizardInstallSource(ctx context.Context, binPath, logDir string) error {
 			return fmt.Errorf("--listen %q: %w", listen, err)
 		}
 		// Write a pairing info file so an SSH'ing agent can grab it.
-		pairingInfo, code, err := beginSourcePairing(ctx, listen, wizardLocalName, wizardPeer, "", binPath, logDir)
+		pairingInfo, code, err := beginSourcePairing(ctx, listen, wizardLocalName, wizardPeer, checkedNodeID, binPath, logDir)
 		if err != nil {
 			return fmt.Errorf("pairing: %w", err)
 		}
@@ -280,7 +301,10 @@ func wizardInstallSource(ctx context.Context, binPath, logDir string) error {
 
 func wizardInstallSink(ctx context.Context, binPath, logDir string) error {
 	if wizardCode == "" || wizardPairURL == "" {
-		return fmt.Errorf("--code and --pair-url are required when --as sink")
+		if wizardFrom != "" && wizardCode == "" {
+			return fmt.Errorf("--code is required with --from")
+		}
+		return fmt.Errorf("--code and --pair-url (or --from) are required when --as sink")
 	}
 	if err := os.MkdirAll(common.ConfigDir, 0o755); err != nil {
 		return err
@@ -729,12 +753,15 @@ func sinkName(s config.SinkTarget) string {
 // A sink is named by its Peer, or by its URL host when Peer is empty. Sinks
 // that cannot be resolved to one node are skipped.
 func sinkForNode(st *tsclient.Status, sinks []config.SinkTarget, nodeID string) (config.SinkTarget, string, bool) {
+	if nodeID == "" {
+		return config.SinkTarget{}, "", false
+	}
 	for _, s := range sinks {
 		name := sinkName(s)
 		if name == "" {
 			continue
 		}
-		if n, err := st.ResolvePeerNode(name); err == nil && n.ID == nodeID {
+		if n, err := st.ResolvePeerNode(name); err == nil && n.ID != "" && n.ID == nodeID {
 			return s, name, true
 		}
 	}
@@ -779,6 +806,9 @@ func beginSourcePairing(ctx context.Context, listen, localName, peer, wantNodeID
 	node, err := st.ResolvePeerNode(peer)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve --peer %q on the tailnet: %w", peer, err)
+	}
+	if node.ID == "" {
+		return "", "", fmt.Errorf("resolve --peer %q on the tailnet: %w", peer, tsclient.ErrPeerNoStableID)
 	}
 	if wantNodeID != "" && node.ID != wantNodeID {
 		return "", "", fmt.Errorf("--peer %q changed tailnet node while the wizard ran; rerun it", peer)
@@ -870,29 +900,48 @@ func guardConfigPeerMismatch(role, path, wantPeer string) error {
 }
 
 // sinkPeerFor picks the peer name to use once --from has resolved to
-// fromPeer. An explicit --peer always wins. Otherwise a sink keeps the
+// fromPeer (with StableID fromNodeID). An explicit --peer is allowed only when
+// it resolves to the same tailnet node as --from, preventing a mismatched
+// invocation from overwriting another peer's key. Otherwise a sink keeps the
 // peer.hostname already in sinkPath when it is the same tailnet node as
-// fromPeer (so a short configured name is not rewritten to the full
-// MagicDNS name); in every other case the name from --from is used.
-func sinkPeerFor(ctx context.Context, role, explicitPeer, fromPeer, sinkPath string) string {
+// fromPeer (so a short configured name is not rewritten to the full MagicDNS
+// name); in every other case the name from --from is used.
+func sinkPeerFor(ctx context.Context, role, explicitPeer, fromPeer, fromNodeID, sinkPath string) (string, error) {
 	if explicitPeer != "" {
-		return explicitPeer
+		if fromNodeID == "" {
+			return "", fmt.Errorf("--from %q: %w", fromPeer, tsclient.ErrPeerNoStableID)
+		}
+		normExplicit := strings.TrimSuffix(strings.TrimSpace(explicitPeer), ".")
+		if !strings.EqualFold(normExplicit, strings.TrimSuffix(strings.TrimSpace(fromPeer), ".")) {
+			st, err := tsclient.CurrentStatus(ctx)
+			if err != nil {
+				return "", fmt.Errorf("verify --peer %q matches --from %q: %w", explicitPeer, fromPeer, err)
+			}
+			have, err := st.ResolvePeerNode(explicitPeer)
+			if err != nil {
+				return "", fmt.Errorf("--peer %q cannot be verified against --from %q: %w", explicitPeer, fromPeer, err)
+			}
+			if have.ID != fromNodeID {
+				return "", fmt.Errorf("--peer %q and --from %q resolve to different tailnet nodes; omit --peer or pass a name for the same node", explicitPeer, fromPeer)
+			}
+		}
+		return explicitPeer, nil
 	}
 	if role == "sink" {
-		if kept := configuredSinkPeerForFrom(ctx, sinkPath, fromPeer); kept != "" {
+		if kept := configuredSinkPeerForFrom(ctx, sinkPath, fromPeer, fromNodeID); kept != "" {
 			fmt.Fprintf(os.Stderr, "agentcookie wizard: keeping sink.yaml peer.hostname %q (same tailnet node as --from %q)\n", kept, fromPeer)
-			return kept
+			return kept, nil
 		}
 	}
-	return fromPeer
+	return fromPeer, nil
 }
 
 // configuredSinkPeerForFrom returns the peer.hostname already in sinkPath when
 // it names the same tailnet node as from (a short name vs the full MagicDNS
 // name), so the guard does not refuse a spelling-only difference. It returns ""
 // when there is no config, the name is the same, or the name resolves to a
-// different, unknown or ambiguous node; the guard then decides as before.
-func configuredSinkPeerForFrom(ctx context.Context, sinkPath, from string) string {
+// different, unknown, ID-less or ambiguous node; the guard then decides as before.
+func configuredSinkPeerForFrom(ctx context.Context, sinkPath, from, wantNodeID string) string {
 	if !fileExists(sinkPath) {
 		return ""
 	}
@@ -908,12 +957,15 @@ func configuredSinkPeerForFrom(ctx context.Context, sinkPath, from string) strin
 	if err != nil {
 		return ""
 	}
-	want, err := st.ResolvePeerNode(from)
-	if err != nil {
-		return ""
+	if wantNodeID == "" {
+		want, err := st.ResolvePeerNode(from)
+		if err != nil || want.ID == "" {
+			return ""
+		}
+		wantNodeID = want.ID
 	}
 	have, err := st.ResolvePeerNode(existing)
-	if err != nil || have.ID != want.ID {
+	if err != nil || have.ID == "" || have.ID != wantNodeID {
 		return ""
 	}
 	return existing
@@ -959,7 +1011,8 @@ func (p *pairingInfoWriter) Write(data []byte) (int, error) {
 // sinkHandoffCommand is the line the operator types on the sink. It names the
 // source by MagicDNS and carries no IP or binary path. Only when Tailscale
 // reports no MagicDNS name, or --listen moved the port off 9998 (which --from
-// assumes), does it fall back to the explicit IP form, and then why says so.
+// assumes), does it fall back to the explicit IP form (with --repair so an
+// already-paired sink completes the active handshake), and then why says so.
 // cmd stays a single runnable line because pairing.json stores it as sink_run.
 func sinkHandoffCommand(from, localName, listen, code string) (cmd, why string) {
 	_, port, _ := net.SplitHostPort(listen)
@@ -970,11 +1023,11 @@ func sinkHandoffCommand(from, localName, listen, code string) (cmd, why string) 
 	if from != "" {
 		why = "--listen uses port " + port + ", not 9998"
 	}
-	return fmt.Sprintf("agentcookie wizard install --as sink --peer %s --code %s --pair-url http://%s/pair", localName, code, listen), why
+	return fmt.Sprintf("agentcookie wizard install --as sink --peer %s --code %s --pair-url http://%s/pair --repair", localName, code, listen), why
 }
 
 // validateWizardFrom checks --from against the other flags.
-func validateWizardFrom(role, from, pairURL string) error {
+func validateWizardFrom(role, from, pairURL, code string) error {
 	if from == "" {
 		return nil
 	}
@@ -984,44 +1037,51 @@ func validateWizardFrom(role, from, pairURL string) error {
 	if pairURL != "" {
 		return fmt.Errorf("--from and --pair-url are alternatives: --from derives the pair URL")
 	}
+	if strings.TrimSpace(code) == "" {
+		return fmt.Errorf("--code is required with --from")
+	}
 	return nil
 }
 
 // resolveSinkFrom resolves the source's tailnet name to its 100.x address
 // through Tailscale status (never system DNS) and returns the peer name to
-// file the key under plus the pairing URL. Ambiguous, unknown or unqueryable
-// names fail closed, so the code is never sent to a name nobody verified.
-func resolveSinkFrom(ctx context.Context, from string) (peer, pairURL string, err error) {
+// file the key under, the pairing URL, and the node's StableID. Ambiguous,
+// unknown, ID-less or unqueryable names fail closed, so the code is never sent
+// to a name nobody verified.
+func resolveSinkFrom(ctx context.Context, from string) (peer, pairURL, nodeID string, err error) {
 	from = strings.TrimSuffix(strings.TrimSpace(from), ".")
 	hint := "pass --peer, --pair-url and --code explicitly to pair without --from"
 	st, err := tsclient.CurrentStatus(ctx)
 	if err != nil {
-		return "", "", fmt.Errorf("--from %q: cannot query Tailscale: %w; %s", from, err, hint)
+		return "", "", "", fmt.Errorf("--from %q: cannot query Tailscale: %w; %s", from, err, hint)
 	}
 	node, err := st.ResolvePeerNode(from)
 	if err != nil {
-		return "", "", fmt.Errorf("--from %q: %w; %s", from, err, hint)
+		return "", "", "", fmt.Errorf("--from %q: %w; %s", from, err, hint)
 	}
 	for _, ip := range node.TailscaleIPs {
 		if tsclient.IsTailnetIP(ip) {
-			return from, fmt.Sprintf("http://%s/pair", net.JoinHostPort(ip, "9998")), nil
+			return from, fmt.Sprintf("http://%s/pair", net.JoinHostPort(ip, "9998")), node.ID, nil
 		}
 	}
-	return "", "", fmt.Errorf("--from %q: %w; %s", from, tsclient.ErrPeerNoIPv4, hint)
+	return "", "", "", fmt.Errorf("--from %q: %w; %s", from, tsclient.ErrPeerNoIPv4, hint)
 }
 
 // peerNodeAuthorizer allows /pair only from the tailnet node with StableID
-// allowedID. A failed lookup refuses too.
+// allowedID. A failed lookup or empty StableID refuses too.
 func peerNodeAuthorizer(allowedID, peerName string) func(*http.Request) error {
 	cache := newWhoisCache(time.Now)
 	return func(r *http.Request) error {
+		if allowedID == "" {
+			return errors.New("cannot identify the expected node")
+		}
 		node, err := cache.lookup(r.Context(), pairing.ClientIP(r))
 		if err != nil {
 			// The whois detail stays local; the caller gets a generic refusal.
 			fmt.Fprintf(os.Stderr, "agentcookie wizard: refused /pair from %s: %v\n", pairing.ClientIP(r), err)
 			return errors.New("cannot identify the calling node")
 		}
-		if node.StableID != allowedID {
+		if node.StableID == "" || node.StableID != allowedID {
 			fmt.Fprintf(os.Stderr, "agentcookie wizard: refused /pair from node %s (%s); only %q may pair\n", node.StableID, node.NodeName, peerName)
 			return fmt.Errorf("this pairing code is for another node")
 		}

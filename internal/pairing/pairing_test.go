@@ -188,7 +188,7 @@ func bannerCode(t *testing.T, buf *syncBuf) Code {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, line := range strings.Split(buf.String(), "\n") {
+		for line := range strings.SplitSeq(buf.String(), "\n") {
 			if _, after, ok := strings.Cut(line, "pairing code:"); ok {
 				return Code(strings.TrimSpace(after))
 			}

@@ -466,6 +466,31 @@ func TestResolvePeerNode(t *testing.T) {
 	if _, err = st.ResolvePeerNode("nope"); !errors.Is(err, ErrPeerNotFound) {
 		t.Fatalf("want ErrPeerNotFound, got %v", err)
 	}
+
+	// Empty or dot-only names must never match peers with blank HostName/DNSName.
+	st.Peer["blank"] = &PeerStatus{ID: "nBlank", HostName: "", DNSName: ""}
+	for _, blank := range []string{"", "   ", "."} {
+		if _, err = st.ResolvePeerNode(blank); !errors.Is(err, ErrPeerNotFound) {
+			t.Errorf("blank name %q: want ErrPeerNotFound, got %v", blank, err)
+		}
+	}
+
+	// Missing StableID must be rejected so identity comparisons never match "" == "".
+	st.Peer["noid"] = &PeerStatus{ID: "", HostName: "no-id-box", DNSName: "no-id-box.tail1.ts.net."}
+	if _, err = st.ResolvePeerNode("no-id-box"); !errors.Is(err, ErrPeerNoStableID) {
+		t.Fatalf("missing StableID: want ErrPeerNoStableID, got %v", err)
+	}
+
+	// Ambiguity formatting handles missing DNSName and missing OS without " ()".
+	st.Peer["d1"] = &PeerStatus{ID: "nD1", HostName: "dup-box", DNSName: "", OS: ""}
+	st.Peer["d2"] = &PeerStatus{ID: "nD2", HostName: "dup-box", DNSName: "dup-box.tail1.ts.net.", OS: ""}
+	_, err = st.ResolvePeerNode("dup-box")
+	if !errors.Is(err, ErrAmbiguousNode) {
+		t.Fatalf("dup-box: want ErrAmbiguousNode, got %v", err)
+	}
+	if strings.Contains(err.Error(), "()") || !strings.Contains(err.Error(), "dup-box") || !strings.Contains(err.Error(), "dup-box.tail1.ts.net") {
+		t.Errorf("ambiguous formatting with empty OS/DNSName looks malformed: %v", err)
+	}
 }
 
 func TestSelfDNSName(t *testing.T) {
