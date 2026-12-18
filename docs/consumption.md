@@ -62,11 +62,16 @@ profile, as `agentcookie doctor` lists it, to read that store alone:
 agentcookie cookies --domain .google.com --store "dia/Profile 11" --json
 ```
 
-`agentcookie stores --json` lists the labels `--store` accepts, without
-reading Safe Storage, so a consumer whose session moves between profiles can
-try each one. `--store` skips the sidecar and every other profile. An unknown store fails
-and lists the available ones, and `skip_chrome_sqlite` refuses it outright,
-since it can only be served by a Safe Storage read.
+`agentcookie stores --json` lists the unambiguous labels `--store` accepts,
+without reading Safe Storage, so a consumer whose session moves between
+profiles can try each one. On Linux (where `--store` is unsupported) or when
+`skip_chrome_sqlite` is set, `stores` returns an empty list (`[]`); if two
+discovered roots share the same `browser/profile` label, `stores` omits the
+ambiguous label with a warning on stderr. `--store` skips the sidecar and every
+other profile. An empty `--store` value or unknown store fails (listing
+available stores when any exist), and `skip_chrome_sqlite` or an unloadable
+`sink.yaml` refuses it outright, since it can only be served by a Safe Storage
+read.
 
 A CLI's auth step should try `agentcookie cookies` first (via `exec.LookPath`),
 and fall back to its existing path when agentcookie is absent or returns

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -64,8 +65,13 @@ with --json.
 		matcher := protocol.NewBlocklistMatcher(bl)
 
 		var cookies []sidecar.Cookie
-		if cookiesStore != "" {
-			cookies, err = collectDomainCookiesFromStore(cookiesStore, cookiesDomain, matcher)
+		storeFlagSet := cmd != nil && cmd.Flags().Changed("store")
+		if storeFlagSet || cookiesStore != "" {
+			label := strings.TrimSpace(cookiesStore)
+			if label == "" {
+				return fmt.Errorf("cookies: --store requires a non-empty browser/profile label")
+			}
+			cookies, err = collectDomainCookiesFromStore(label, cookiesDomain, matcher)
 		} else {
 			cookies, err = collectDomainCookiesUnion(path, cookiesDomain, matcher)
 		}
@@ -122,10 +128,13 @@ var errProfileReadsDisabled = errors.New("sink.yaml sets skip_chrome_sqlite, whi
 // exists but fails to load, or cannot be checked, may still set
 // skip_chrome_sqlite, so it fails closed and says why.
 func profileReadGate() (string, error) {
-	sinkCfg, loadErr := config.LoadSink(common.ConfigDir) // nil when absent or invalid
-	sinkPath := filepath.Join(common.ConfigDir, "sink.yaml")
-	if _, statErr := os.Stat(sinkPath); loadErr != nil && !os.IsNotExist(statErr) {
-		return "", fmt.Errorf("%s could not be loaded (%v)", sinkPath, loadErr)
+	sinkCfg, loadErr := config.LoadSink(common.ConfigDir)
+	if loadErr != nil {
+		if errors.Is(loadErr, fs.ErrNotExist) {
+			return "", nil
+		}
+		sinkPath := filepath.Join(common.ConfigDir, "sink.yaml")
+		return "", fmt.Errorf("%s could not be loaded: %w", sinkPath, loadErr)
 	}
 	if !safeStorageReadAllowed(sinkCfg) {
 		return "", errProfileReadsDisabled
@@ -163,6 +172,9 @@ func collectDomainCookiesFromStore(label, domain string, matcher *protocol.Block
 	}
 	switch len(matches) {
 	case 0:
+		if len(labels) == 0 {
+			return nil, fmt.Errorf("no browser profile store %q (no browser profiles discovered)", label)
+		}
 		sort.Strings(labels)
 		return nil, fmt.Errorf("no browser profile store %q; available: %s", label, strings.Join(labels, ", "))
 	case 1:

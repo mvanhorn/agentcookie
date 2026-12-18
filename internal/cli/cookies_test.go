@@ -668,3 +668,242 @@ func TestStoresCommandListsLabelsWithoutSafeStorage(t *testing.T) {
 		t.Errorf("stores read Safe Storage %d time(s); want 0", n)
 	}
 }
+
+func TestCookiesCommandExplicitEmptyStoreFlagRejected(t *testing.T) {
+	skipUnlessDarwin(t)
+	home := seedTwoGoogleProfiles(t)
+	sidecarPath, err := sidecar.DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeSidecarAt(t, sidecarPath, [][3]string{{".google.com", "SID", "from-sidecar"}})
+
+	for _, rawVal := range []string{"", "   "} {
+		t.Run("store="+rawVal, func(t *testing.T) {
+			stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+			var out bytes.Buffer
+			cookiesCmd.SetOut(&out)
+			cookiesCmd.SetErr(&bytes.Buffer{})
+			t.Cleanup(func() {
+				cookiesCmd.SetOut(nil)
+				cookiesCmd.SetErr(nil)
+				cookiesCmd.SetArgs(nil)
+				cookiesDomain, cookiesStore = "", ""
+				if f := cookiesCmd.Flags().Lookup("store"); f != nil {
+					f.Changed = false
+				}
+				if f := cookiesCmd.Flags().Lookup("domain"); f != nil {
+					f.Changed = false
+				}
+			})
+
+			if err := cookiesCmd.ParseFlags([]string{"--domain", ".google.com", "--store", rawVal}); err != nil {
+				t.Fatalf("ParseFlags: %v", err)
+			}
+			err := cookiesCmd.RunE(cookiesCmd, nil)
+			if err == nil || !strings.Contains(err.Error(), "--store requires a non-empty") {
+				t.Fatalf("expected empty --store rejection; got err=%v out=%q", err, out.String())
+			}
+			if out.Len() != 0 {
+				t.Errorf("empty --store emitted cookies: %q", out.String())
+			}
+			if n := stub.count(); n != 0 {
+				t.Errorf("empty --store read Safe Storage %d time(s); want 0", n)
+			}
+		})
+	}
+	_ = home
+}
+
+func TestCollectDomainCookiesFromStore_NoStoresCleanError(t *testing.T) {
+	skipUnlessDarwin(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CHROME_USER_DATA_DIR", "")
+	withConfigDir(t, t.TempDir())
+	stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+
+	_, err := collectDomainCookiesFromStore("chrome/Default", ".google.com", nil)
+	if err == nil || !strings.Contains(err.Error(), "no browser profiles discovered") {
+		t.Fatalf("expected clean no-profiles error; got %v", err)
+	}
+	if strings.Contains(err.Error(), "available:") {
+		t.Errorf("error should not have dangling available list: %v", err)
+	}
+	if n := stub.count(); n != 0 {
+		t.Errorf("Safe Storage read %d time(s); want 0", n)
+	}
+}
+
+func TestCollectDomainCookiesFromStore_EnforcesBlocklist(t *testing.T) {
+	skipUnlessDarwin(t)
+	seedTwoGoogleProfiles(t)
+	stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+	matcher := protocol.NewBlocklistMatcher(&config.Blocklist{
+		Domains: []config.BlocklistEntry{{Pattern: "google.com"}, {Pattern: "%.google.com"}},
+	})
+
+	got, err := collectDomainCookiesFromStore("dia/Profile 11", ".google.com", matcher)
+	if err != nil {
+		t.Fatalf("collectDomainCookiesFromStore: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("blocklisted domain should yield 0 cookies; got %+v", got)
+	}
+}
+
+func TestStoresOmitsAmbiguousCollidingLabels(t *testing.T) {
+	skipUnlessDarwin(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CHROME_USER_DATA_DIR", "")
+	configDir := t.TempDir()
+	withConfigDir(t, configDir)
+
+	// Two distinct Chrome roots both containing a Default profile -> both label as chrome/Default.
+	stdDefault := filepath.Join(home, "Library", "Application Support", "Google", "Chrome", "Default")
+	if err := os.MkdirAll(stdDefault, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedSourceCookiesDB(t, filepath.Join(stdDefault, "Cookies"), []chrome.Cookie{
+		{HostKey: ".example.com", Name: "a", Value: "1", Path: "/"},
+	}, safeStorageTestKey)
+
+	cdpRoot := filepath.Join(home, "custom-cdp-root")
+	cdpDefault := filepath.Join(cdpRoot, "Default")
+	if err := os.MkdirAll(cdpDefault, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedSourceCookiesDB(t, filepath.Join(cdpDefault, "Cookies"), []chrome.Cookie{
+		{HostKey: ".example.com", Name: "b", Value: "2", Path: "/"},
+	}, safeStorageTestKey)
+
+	writeFile(t, filepath.Join(configDir, "sink.yaml"), "listen:\n  addr: 100.80.229.80:9999\npeer:\n  hostname: macbook-pro\ncdp:\n  profile_dir: "+cdpRoot+"\n")
+	// Plus one unambiguous Dia store.
+	seedDiaProfile(t, home, "Profile 11", []chrome.Cookie{
+		{HostKey: ".google.com", Name: "SID", Value: "profile-11", Path: "/"},
+	})
+
+	stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+	var out, errBuf bytes.Buffer
+	storesCmd.SetOut(&out)
+	storesCmd.SetErr(&errBuf)
+	t.Cleanup(func() { storesCmd.SetOut(nil); storesCmd.SetErr(nil); common.JSON = false })
+	common.JSON = true
+
+	if err := storesCmd.RunE(storesCmd, nil); err != nil {
+		t.Fatalf("stores: %v", err)
+	}
+	if n := stub.count(); n != 0 {
+		t.Errorf("stores read Safe Storage %d time(s); want 0", n)
+	}
+	var labels []string
+	if err := json.Unmarshal(out.Bytes(), &labels); err != nil {
+		t.Fatalf("unmarshal stores --json (%q): %v", out.String(), err)
+	}
+	if strings.Join(labels, ",") != "dia/Profile 11" {
+		t.Fatalf("stores must omit ambiguous chrome/Default and keep dia/Profile 11; got %v", labels)
+	}
+	if !strings.Contains(errBuf.String(), `omitting ambiguous store "chrome/Default"`) {
+		t.Errorf("expected ambiguity diagnostic on stderr; got %q", errBuf.String())
+	}
+	// Every advertised label resolves to exactly one store.
+	for _, lbl := range labels {
+		got, err := collectDomainCookiesFromStore(lbl, ".google.com", nil)
+		if err != nil || len(got) != 1 || got[0].Value != "profile-11" {
+			t.Errorf("advertised store %q failed resolution: got=%+v err=%v", lbl, got, err)
+		}
+	}
+}
+
+func TestStoresNonDarwinAndSkipChromeSQLite(t *testing.T) {
+	t.Run("non-darwin returns empty JSON array without Safe Storage", func(t *testing.T) {
+		prev := storesOnMacOS
+		storesOnMacOS = func() bool { return false }
+		t.Cleanup(func() { storesOnMacOS = prev })
+
+		stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+		var out bytes.Buffer
+		storesCmd.SetOut(&out)
+		t.Cleanup(func() { storesCmd.SetOut(nil); common.JSON = false })
+		common.JSON = true
+		if err := storesCmd.RunE(storesCmd, nil); err != nil {
+			t.Fatalf("stores on non-darwin: %v", err)
+		}
+		if got := strings.TrimSpace(out.String()); got != "[]" {
+			t.Errorf("stores --json on non-darwin = %q, want []", got)
+		}
+		if n := stub.count(); n != 0 {
+			t.Errorf("Safe Storage read %d time(s); want 0", n)
+		}
+	})
+
+	t.Run("skip_chrome_sqlite returns empty array with stderr note", func(t *testing.T) {
+		skipUnlessDarwin(t)
+		seedTwoGoogleProfiles(t)
+		writeFile(t, filepath.Join(common.ConfigDir, "sink.yaml"), "listen:\n  addr: 100.80.229.80:9999\npeer:\n  hostname: macbook-pro\nskip_chrome_sqlite: true\n")
+		stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+
+		var out, errBuf bytes.Buffer
+		storesCmd.SetOut(&out)
+		storesCmd.SetErr(&errBuf)
+		t.Cleanup(func() { storesCmd.SetOut(nil); storesCmd.SetErr(nil); common.JSON = false })
+		common.JSON = true
+		if err := storesCmd.RunE(storesCmd, nil); err != nil {
+			t.Fatalf("stores under skip_chrome_sqlite: %v", err)
+		}
+		if got := strings.TrimSpace(out.String()); got != "[]" {
+			t.Errorf("stores --json = %q, want []", got)
+		}
+		if !strings.Contains(errBuf.String(), "skip_chrome_sqlite") {
+			t.Errorf("expected skip_chrome_sqlite note on stderr; got %q", errBuf.String())
+		}
+		if n := stub.count(); n != 0 {
+			t.Errorf("Safe Storage read %d time(s); want 0", n)
+		}
+	})
+}
+
+func TestProfileReadGateAndStores_FailClosedOnMalformedAndUnreadableSinkYAML(t *testing.T) {
+	skipUnlessDarwin(t)
+
+	t.Run("malformed sink.yaml fails closed", func(t *testing.T) {
+		seedTwoGoogleProfiles(t)
+		writeFile(t, filepath.Join(common.ConfigDir, "sink.yaml"), "peer:\n  hostname: macbook-pro\n")
+		stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+
+		if _, err := collectDomainCookiesFromStore("dia/Profile 11", ".google.com", nil); err == nil || !strings.Contains(err.Error(), "could not be loaded") {
+			t.Fatalf("expected malformed sink.yaml refusal from --store; got %v", err)
+		}
+		if _, err := listUsableStores(&bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "could not be loaded") {
+			t.Fatalf("expected malformed sink.yaml refusal from stores; got %v", err)
+		}
+		if n := stub.count(); n != 0 {
+			t.Errorf("Safe Storage read %d time(s); want 0", n)
+		}
+	})
+
+	t.Run("unreadable sink.yaml fails closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores file modes")
+		}
+		seedTwoGoogleProfiles(t)
+		sinkPath := filepath.Join(common.ConfigDir, "sink.yaml")
+		writeFile(t, sinkPath, "listen:\n  addr: 100.80.229.80:9999\npeer:\n  hostname: macbook-pro\n")
+		if err := os.Chmod(sinkPath, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sinkPath, 0o600) })
+		stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
+
+		if _, err := collectDomainCookiesFromStore("dia/Profile 11", ".google.com", nil); err == nil || !strings.Contains(err.Error(), "could not be loaded") {
+			t.Fatalf("expected unreadable sink.yaml refusal from --store; got %v", err)
+		}
+		if _, err := listUsableStores(&bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "could not be loaded") {
+			t.Fatalf("expected unreadable sink.yaml refusal from stores; got %v", err)
+		}
+		if n := stub.count(); n != 0 {
+			t.Errorf("Safe Storage read %d time(s); want 0", n)
+		}
+	})
+}

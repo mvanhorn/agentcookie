@@ -2,14 +2,23 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"sort"
+	"io"
+	"maps"
+	"runtime"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/mvanhorn/agentcookie/internal/chromepaths"
-	"github.com/mvanhorn/agentcookie/internal/config"
 )
+
+// storesOnMacOS reports whether browser profile decryption (and therefore
+// cookies --store) is supported on this platform. A seam so tests can verify
+// Linux behavior on macOS.
+var storesOnMacOS = func() bool { return runtime.GOOS == "darwin" }
 
 var storesCmd = &cobra.Command{
 	Use:   "stores",
@@ -19,10 +28,18 @@ cookies --store accepts (browser/profile, e.g. dia/Profile 11). It only
 discovers profile folders and never reads Safe Storage, so a consumer can find
 which profile holds a session by trying each store in turn.
 
+On Linux (where cookies --store is unsupported) or when sink.yaml sets
+skip_chrome_sqlite, stores prints an empty list. Any ambiguous label shared by
+multiple profile directories is omitted with a warning on stderr so every
+printed label resolves to exactly one store.
+
   agentcookie stores
   agentcookie stores --json`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		labels := storeLabels()
+		labels, err := listUsableStores(cmd.ErrOrStderr())
+		if err != nil {
+			return fmt.Errorf("stores: %w", err)
+		}
 		if common.JSON {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(labels)
 		}
@@ -33,17 +50,38 @@ which profile holds a session by trying each store in turn.
 	},
 }
 
-// storeLabels returns the sorted labels of every discovered profile store,
-// including a configured CDP profile dir.
-func storeLabels() []string {
-	profileDir := ""
-	if cfg, _ := config.LoadSink(common.ConfigDir); cfg != nil {
-		profileDir = cfg.CDP.ProfileDir
+// listUsableStores returns the sorted unambiguous labels that cookies --store
+// accepts on this machine, without touching Safe Storage.
+func listUsableStores(warnOut io.Writer) ([]string, error) {
+	if !storesOnMacOS() {
+		return []string{}, nil
+	}
+	profileDir, err := profileReadGate()
+	if errors.Is(err, errProfileReadsDisabled) {
+		if warnOut != nil {
+			fmt.Fprintf(warnOut, "agentcookie stores: %v\n", err)
+		}
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	byLabel := map[string][]string{}
+	for _, s := range chromepaths.DiscoverForConfig(profileDir).Stores {
+		lbl := storeLabel(s)
+		byLabel[lbl] = append(byLabel[lbl], s.CookiesPath)
 	}
 	labels := []string{}
-	for _, s := range chromepaths.DiscoverForConfig(profileDir).Stores {
-		labels = append(labels, storeLabel(s))
+	for _, lbl := range slices.Sorted(maps.Keys(byLabel)) {
+		paths := byLabel[lbl]
+		if len(paths) > 1 {
+			slices.Sort(paths)
+			if warnOut != nil {
+				fmt.Fprintf(warnOut, "agentcookie stores: omitting ambiguous store %q (%d matching profiles: %s)\n", lbl, len(paths), strings.Join(paths, ", "))
+			}
+			continue
+		}
+		labels = append(labels, lbl)
 	}
-	sort.Strings(labels)
-	return labels
+	return labels, nil
 }
