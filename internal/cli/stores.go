@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/mvanhorn/agentcookie/internal/chrome"
 	"github.com/mvanhorn/agentcookie/internal/chromepaths"
 )
 
@@ -68,6 +69,9 @@ func listUsableStores(warnOut io.Writer) ([]string, error) {
 	}
 	byLabel := map[string][]string{}
 	for _, s := range chromepaths.DiscoverForConfig(profileDir).Stores {
+		if _, err := chrome.LookupBrowser(s.Browser); err != nil {
+			continue
+		}
 		lbl := storeLabel(s)
 		byLabel[lbl] = append(byLabel[lbl], s.CookiesPath)
 	}

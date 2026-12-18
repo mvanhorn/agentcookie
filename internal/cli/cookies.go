@@ -163,15 +163,24 @@ func collectDomainCookiesFromStore(label, domain string, matcher *protocol.Block
 		return nil, fmt.Errorf("--store: %w", err)
 	}
 	var matches []chromepaths.Store
-	var labels []string
+	labelCounts := map[string]int{}
 	for _, s := range chromepaths.DiscoverForConfig(profileDir).Stores {
-		labels = append(labels, storeLabel(s))
-		if storeLabel(s) == label {
+		lbl := storeLabel(s)
+		if lbl == label {
 			matches = append(matches, s)
+		}
+		if _, err := chrome.LookupBrowser(s.Browser); err == nil {
+			labelCounts[lbl]++
 		}
 	}
 	switch len(matches) {
 	case 0:
+		var labels []string
+		for lbl, count := range labelCounts {
+			if count == 1 {
+				labels = append(labels, lbl)
+			}
+		}
 		if len(labels) == 0 {
 			return nil, fmt.Errorf("no browser profile store %q (no browser profiles discovered)", label)
 		}

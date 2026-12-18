@@ -783,6 +783,14 @@ func TestStoresOmitsAmbiguousCollidingLabels(t *testing.T) {
 	seedDiaProfile(t, home, "Profile 11", []chrome.Cookie{
 		{HostKey: ".google.com", Name: "SID", Value: "profile-11", Path: "/"},
 	})
+	// Plus an unsupported Chromium store that cookies --store cannot decrypt.
+	chromiumDefault := filepath.Join(home, "Library", "Application Support", "Chromium", "Default")
+	if err := os.MkdirAll(chromiumDefault, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seedSourceCookiesDB(t, filepath.Join(chromiumDefault, "Cookies"), []chrome.Cookie{
+		{HostKey: ".example.com", Name: "c", Value: "3", Path: "/"},
+	}, safeStorageTestKey)
 
 	stub := stubChromeDecryptKey(t, func(int) ([]byte, error) { return safeStorageTestKey, nil })
 	var out, errBuf bytes.Buffer
