@@ -471,7 +471,7 @@ func readYAMLFile(path string) ([]byte, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("not found: %s (start from examples/ in this repo)", path)
+			return nil, fmt.Errorf("not found: %s (start from examples/ in this repo): %w", path, err)
 		}
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}

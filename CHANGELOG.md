@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Read a single browser profile with `cookies --store` and list profiles with `stores` (#184, by @mikefwille)
+
+- `agentcookie cookies --domain <domain> --store <browser/profile>` reads matching cookies from one named browser profile on macOS without mixing in the sidecar or other profiles, preventing multi-account cookie jars (such as Google profiles in Dia or Chrome) from being spliced together. Blocklist filtering still applies, empty `--store` values are rejected, unknown or ambiguous labels fail loudly, and `skip_chrome_sqlite` or an unloadable `sink.yaml` refuses the read with zero Safe Storage access.
+- `agentcookie stores [--json]` lists the unambiguous `browser/profile` labels accepted by `cookies --store` without reading Safe Storage (returning an empty list on Linux or under `skip_chrome_sqlite`, failing closed on an unloadable `sink.yaml`, and omitting colliding labels with a warning on stderr).
+
 ### `source` no longer ships Google account session cookies (#187, by @pando-b)
 
 Google sets one login session on several domains: google.com, youtube.com and each country domain such as google.co.uk. A blocklist entry for google.com does not cover the others, so the YouTube and country-domain copies of the session (`SID`, `__Secure-3PSID`, `__Secure-1PSIDTS` and the rest of that family) were still pushed to the sink. When the sink used one, Google saw a single session on two machines, revoked it, and signed the source Mac out of Gmail within minutes. `source` (watch, once, and CDP sources), `cmux-sync`, `profile-sync`, `export` and `agent-sync` now never ship these cookies from any of those domains, whatever the cookie policy or `--skip-dbsc-suspect` says. They show up in the skipped count in `agentcookie doctor`. Other cookies on those domains behave as before. google.com session cookies used to ship with a DBSC warning in the default mode; they are now skipped too. Sign the sink's Chrome into the account directly instead. A sink that already received copies from an earlier version keeps them, because the sink never deletes cookies: sign that Chrome out of Google once and back in, restart any running live-CDP sink (so its in-memory reinjector drops the pre-upgrade payload), and sign in again on the source Mac.
