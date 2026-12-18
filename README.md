@@ -349,10 +349,11 @@ macOS sinks are still supported. The wizard works:
 ```bash
 # On the second Mac
 agentcookie wizard install --as sink \
-  --peer <source-mac-hostname> \
-  --code <pairing-code> \
-  --pair-url http://<source-mac>:9998/pair
+  --from <source-mac-tailnet-name> \
+  --code <pairing-code>
 ```
+
+The source's wizard prints this exact line for you, with its own tailnet name, so there is no IP or path to copy. It accepts the code only from the Mac you named with `--peer`. Type the line rather than emailing or pasting it. The explicit `--peer <name> --code <code> --pair-url http://<source-mac>:9998/pair` form still works. If the source's own LaunchAgent holds port 9998, the wizard says so and prints the `launchctl bootout gui/$(id -u)/dev.agentcookie.source` and `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.agentcookie.source.plist` commands (stopping it is not enough because KeepAlive restarts it). To replace a sink, pair the new one with `--add-sink` first, then run `agentcookie sinks remove <old>` (it refuses to remove the only sink). Skip the remove to keep both.
 
 The macOS sink writes to Chrome's encrypted SQLite, the plaintext sidecar, and per-CLI adapter session files. It can also run CDP injection into a managed Chrome subprocess. See [docs/quickstart.md](docs/quickstart.md) for the full macOS-to-macOS walkthrough.
 
@@ -473,7 +474,7 @@ Chrome's Device Bound Session Credentials (DBSC) tie a session to one machine's 
 
 As of August 2026, the one broad adopter is Google's own account and Workspace cookies. The vast majority of sites, and every Printing Press CLI agentcookie feeds, do not use DBSC and sync as before.
 
-For Google sessions: sign the sink's Chrome into the same Google account once. It establishes its own device-bound session locally, no cookie copy required.
+For Google sessions: sign the sink's Chrome into the same Google account once. It establishes its own device-bound session locally, no cookie copy required. agentcookie never ships Google account session cookies (`SID`, `__Secure-3PSID`, `__Secure-1PSIDTS` and the rest of that family) from google.com, youtube.com or any Google country domain, because Google revokes a session it sees on two machines and that signs the source out.
 
 The secrets bus (bearer tokens, API keys, OAuth refresh tokens) is untouched by DBSC and replicates normally.
 

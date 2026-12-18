@@ -55,7 +55,7 @@ Same flow, opposite role:
 
 1. SSH or screen-share into your sink Mac.
 2. Extract the same release tarball.
-3. Run: `./install-beta.sh --as sink --peer <macbook> --code <pairing-code> --pair-url <pair-url>` (the source's wizard install printed the code + URL for you to copy here).
+3. Run: `./install-beta.sh --as sink --peer <macbook> --code <pairing-code> --pair-url <pair-url>` (the source's wizard install printed the code + URL for you to copy here). If `agentcookie` is already installed on this Mac, run the one short line the source printed instead: `agentcookie wizard install --as sink --from <macbook-tailnet-name> --code <pairing-code>`. Type it; don't email or paste it into a shared channel.
 4. The script verifies the code signature, places the binary, runs `agentcookie wizard install --as sink ...`, and ends with `doctor`.
 
 On a GUI install (you're at the sink's keyboard, or you opened Terminal locally), you'll see one Keychain prompt asking permission for `agentcookie` to access Chrome Safe Storage. Click **Always Allow**.
