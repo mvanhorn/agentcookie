@@ -147,12 +147,18 @@ func osDefaultChromeRoot() string {
 }
 
 // browserForRoot returns a browser identifier based on the root path.
+// It matches whole path components, never substrings, so a home directory
+// such as /Users/knowledge or /home/ledger (both contain "edge") does not
+// relabel a Chrome profile as another browser and send key lookup to the
+// wrong Safe Storage item.
 func browserForRoot(root string) string {
 	lower := strings.ToLower(filepath.ToSlash(root))
 	switch {
-	case strings.Contains(lower, "brave"):
+	case hasPathComponent(lower, func(c string) bool { return c == "bravesoftware" || c == "brave-browser" }):
 		return "brave"
-	case strings.Contains(lower, "edge"):
+	case hasPathComponent(lower, func(c string) bool {
+		return strings.HasPrefix(c, "microsoft edge") || strings.HasPrefix(c, "microsoft-edge")
+	}):
 		return "edge"
 	case isArdiaRoot(lower):
 		// Must run BEFORE the generic "chromium" check because Ardia's
@@ -160,7 +166,7 @@ func browserForRoot(root string) string {
 		// consecutive pair also keeps unrelated paths containing "ardia"
 		// classified as chrome.
 		return "ardia"
-	case strings.Contains(lower, "chromium"):
+	case hasPathComponent(lower, func(c string) bool { return c == "chromium" }):
 		return "chromium"
 	case isDiaUserDataRoot(lower):
 		// Require the Dia/User Data pair, not a lone "dia" component.
@@ -171,6 +177,17 @@ func browserForRoot(root string) string {
 	default:
 		return "chrome"
 	}
+}
+
+// hasPathComponent reports whether any component of slashPath satisfies
+// match. slashPath must already use forward slashes and be lowercased.
+func hasPathComponent(slashPath string, match func(component string) bool) bool {
+	for _, c := range strings.Split(slashPath, "/") {
+		if match(c) {
+			return true
+		}
+	}
+	return false
 }
 
 // isArdiaRoot reports whether slashPath contains consecutive Ardia support-dir
