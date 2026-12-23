@@ -525,6 +525,14 @@ func TestBrowserForRoot(t *testing.T) {
 		{"/Users/me/Library/Application Support/Chromium", "chromium"},
 		{"/Users/ardia/Library/Application Support/Google/Chrome", "chrome"},
 		{"/tmp/ardia/chrome-profile", "chrome"},
+		{"/Users/knowledge/Library/Application Support/Google/Chrome", "chrome"}, // "knowledge" contains "edge"
+		{"/home/ledger/.config/google-chrome", "chrome"},                         // "ledger" contains "edge"
+		{"/home/ledger/chrome-profile", "chrome"},
+		{"/Users/bravesoul/Library/Application Support/Google/Chrome", "chrome"},
+		{"/home/chromium-dev/.config/google-chrome", "chrome"},
+		{"/home/me/.config/chromium/Default", "chromium"},
+		{"/home/me/.config/BraveSoftware/Brave-Browser/Profile 1", "brave"},
+		{"/Users/me/Library/Application Support/Microsoft Edge/Default", "edge"},
 	}
 
 	for _, tc := range cases {
